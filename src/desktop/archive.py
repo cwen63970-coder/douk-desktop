@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 from PIL import Image
@@ -14,11 +15,40 @@ from .settings_bridge import SettingsError
 __all__ = ["ArchiveService"]
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".webp", ".png"}
-MEDIA_EXTS = IMAGE_EXTS | {".mp4"}
+VIDEO_EXTS = {".mp4", ".mov"}
+MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
+
+_INDEX_SUFFIX = re.compile(r"_\d+$")
+_CREATIONFLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+# ffmpeg transcodes are the heaviest part of thumbnail generation; cap how many
+# run at once when the async server fans requests out via asyncio.to_thread.
+_FFMPEG_SEM = threading.BoundedSemaphore(2)
+# Serialize generation per (aweme_id, index) so duplicate concurrent requests
+# don't write the same thumbnail/temp file at the same time.
+_THUMB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
+_THUMB_LOCKS_GUARD = threading.Lock()
 
 
 def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _thumb_lock(aweme_id: str, index: int) -> threading.Lock:
+    key = (aweme_id, index)
+    with _THUMB_LOCKS_GUARD:
+        lock = _THUMB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THUMB_LOCKS[key] = lock
+        return lock
 
 
 class ArchiveService:
@@ -41,6 +71,14 @@ class ArchiveService:
         # aweme_id becomes part of the thumbnail filename; reject path-like values.
         if not aweme_id or "/" in aweme_id or "\\" in aweme_id or ".." in aweme_id:
             return None
+        if isinstance(index, bool):
+            return None
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return None
+        if index < 0:
+            return None
         work = self.store.get_work(aweme_id)
         if not work:
             return None
@@ -52,34 +90,72 @@ class ArchiveService:
         ext = src.suffix.lower()
         if ext in IMAGE_EXTS:
             out = out_dir / f"{aweme_id}_{index}.webp"
-            try:
-                if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
-                    return out
-                with Image.open(src) as im:
-                    im = im.convert("RGB")
-                    im.thumbnail((320, 320))
-                    im.save(out, "WEBP", quality=80)
-                return out
-            except Exception:
-                return None
-        if ext == ".mp4":
-            ffmpeg = shutil.which("ffmpeg")
+            with _thumb_lock(aweme_id, index):
+                return self._make_image_thumb(src, out)
+        if ext in VIDEO_EXTS:
+            out = out_dir / f"{aweme_id}_{index}.jpg"
+            ffmpeg = self._ffmpeg_path()
             if not ffmpeg:
                 return None
-            out = out_dir / f"{aweme_id}_{index}.jpg"
+            with _thumb_lock(aweme_id, index):
+                return self._make_video_thumb(ffmpeg, src, out)
+        return None
+
+    @staticmethod
+    def _make_image_thumb(src: Path, out: Path) -> Path | None:
+        tmp = out.with_name(f".{out.name}.tmp")
+        try:
             if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
                 return out
-            try:
-                subprocess.run(
+            with Image.open(src) as im:
+                im = im.convert("RGB")
+                im.thumbnail((320, 320))
+                im.save(tmp, "WEBP", quality=80)
+            os.replace(tmp, out)
+            return out
+        except Exception:
+            return None
+        finally:
+            _unlink_quiet(tmp)
+
+    @staticmethod
+    def _make_video_thumb(ffmpeg: str, src: Path, out: Path) -> Path | None:
+        # Keep the image extension on the temp name so ffmpeg can infer the muxer.
+        tmp = out.with_name(f".{out.stem}.tmp{out.suffix}")
+        try:
+            if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+                return out
+            with _FFMPEG_SEM:
+                proc = subprocess.run(
                     [ffmpeg, "-y", "-ss", "1", "-i", str(src), "-frames:v", "1",
-                     "-vf", "scale=320:-2", str(out)],
+                     "-vf", "scale=320:-2", str(tmp)],
                     capture_output=True,
                     timeout=30,
+                    creationflags=_CREATIONFLAGS,
                 )
-            except Exception:
+            if proc.returncode != 0:
                 return None
-            return out if out.is_file() else None
-        return None
+            if not tmp.is_file() or tmp.stat().st_size <= 0:
+                return None
+            os.replace(tmp, out)
+            return out
+        except Exception:
+            return None
+        finally:
+            _unlink_quiet(tmp)
+
+    def _ffmpeg_path(self) -> str | None:
+        try:
+            raw = self.bridge.read_all().get("ffmpeg")
+        except SettingsError:
+            raw = None
+        if isinstance(raw, str) and raw.strip():
+            candidate = Path(raw.strip())
+            if not candidate.is_absolute():
+                candidate = self.volume / candidate
+            if candidate.is_file():
+                return str(candidate)
+        return shutil.which("ffmpeg")
 
     def _legacy_root(self) -> Path:
         try:
@@ -88,19 +164,32 @@ class ArchiveService:
             raw = None
         if isinstance(raw, str) and raw.strip():
             root = Path(raw.strip())
-            return root if root.is_absolute() else self.volume / root
+            if not root.is_absolute():
+                root = self.volume / root
+            if root.is_dir():
+                return root
         return self.volume
 
     def index_legacy_works(self) -> int:
-        detail_db = self.volume / "Data" / "DetailData.db"
-        if not detail_db.is_file():
-            return 0
         root = self._legacy_root()
-        desktop_dir = os.path.normcase(os.path.abspath(self.volume / "desktop"))
+        detail_db = next(
+            (
+                p
+                for p in (root / "Data" / "DetailData.db", self.volume / "Data" / "DetailData.db")
+                if p.is_file()
+            ),
+            None,
+        )
+        if detail_db is None:
+            return 0
+        skip_dirs = {
+            os.path.normcase(os.path.abspath(self.volume / "desktop")),
+            os.path.normcase(os.path.abspath(self.volume / "Cache")),
+        }
         candidates: list[Path] = []
         if root.is_dir():
             for dirpath, dirnames, filenames in os.walk(root):
-                if os.path.normcase(os.path.abspath(dirpath)) == desktop_dir:
+                if os.path.normcase(os.path.abspath(dirpath)) in skip_dirs:
                     dirnames[:] = []
                     continue
                 base = Path(dirpath)
@@ -124,8 +213,9 @@ class ArchiveService:
                     aweme_id = str(data.get("作品ID") or "").strip()
                     if not aweme_id or self.store.get_work(aweme_id):
                         continue
+                    media_type = data.get("作品类型") or ""
                     matches = self._match_legacy_path(data, candidates)
-                    main_file = self._pick_main_file(matches)
+                    main_file = self._pick_main_file(matches, media_type)
                     if not main_file:
                         continue
                     self.store.upsert_work(
@@ -134,7 +224,7 @@ class ArchiveService:
                             "title": data.get("作品描述") or "",
                             "author": data.get("账号昵称") or "",
                             "author_id": str(data.get("UID") or ""),
-                            "media_type": data.get("作品类型") or "",
+                            "media_type": media_type,
                             "create_time": data.get("发布时间") or "",
                             "save_time": data.get("采集时间") or "",
                             "file_path": str(main_file),
@@ -169,15 +259,56 @@ class ArchiveService:
         return matched
 
     @staticmethod
-    def _pick_main_file(matches: list[Path]) -> Path | None:
+    def _pick_main_file(matches: list[Path], media_type: str = "") -> Path | None:
+        media_type = (media_type or "").strip()
+        prefers_video = media_type in ("视频", "实况")
+        prefers_album = media_type == "图集"
+        fallback: Path | None = None
         for path in matches:
             if path.is_dir():
+                try:
+                    entries = list(path.iterdir())
+                except OSError:
+                    continue
                 files = sorted(
-                    f for f in path.iterdir()
-                    if f.is_file() and f.suffix.lower() in MEDIA_EXTS
+                    f for f in entries
+                    if f.is_file()
+                    and f.suffix.lower() in MEDIA_EXTS
+                    # Covers share the folder (detail) name: "<name>.jpeg" / "<name>.webp".
+                    and not (f.suffix.lower() in IMAGE_EXTS and f.stem == path.name)
                 )
-                if files:
-                    return files[0]
-            elif path.is_file() and path.suffix.lower() in MEDIA_EXTS:
+                if not files:
+                    continue
+                if prefers_video:
+                    videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
+                    if videos:
+                        return videos[0]
+                if prefers_album:
+                    images = [
+                        f for f in files
+                        if f.suffix.lower() in IMAGE_EXTS and _INDEX_SUFFIX.search(f.stem)
+                    ]
+                    if images:
+                        return images[0]
+                if fallback is None:
+                    fallback = files[0]
+            elif path.is_file():
+                ext = path.suffix.lower()
+                if ext not in MEDIA_EXTS:
+                    continue
+                # Flat layout: numbered album images are "<name>_<n>.<ext>"; a cover
+                # is "<name>.<ext>" without the numeric suffix.
+                if ext in IMAGE_EXTS and not _INDEX_SUFFIX.search(path.stem):
+                    if fallback is None:
+                        fallback = path
+                    continue
+                if prefers_video and ext not in VIDEO_EXTS:
+                    if fallback is None:
+                        fallback = path
+                    continue
+                if prefers_album and ext not in IMAGE_EXTS:
+                    if fallback is None:
+                        fallback = path
+                    continue
                 return path
-        return None
+        return fallback
