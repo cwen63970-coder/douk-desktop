@@ -245,7 +245,7 @@ class Engine:
         await self.ensure_params()
         raw = await Collects(self.parameter).run()
         if not raw:
-            return []
+            raise RuntimeError("获取收藏夹列表失败，请检查抖音登录 Cookie 或网络")
         return self.tk.extractor.extract_collects_info(raw)
 
     async def stop(self) -> None:

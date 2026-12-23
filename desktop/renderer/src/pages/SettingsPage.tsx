@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { Toggle } from "../components/Toggle";
 import { useAppStore } from "../store";
+import type { AppSettings } from "../types";
 
 type TabKey = "general" | "network" | "douyin" | "tiktok" | "about";
+type Platform = "douyin" | "tiktok";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "general", label: "通用" },
@@ -21,6 +23,18 @@ const EDITABLE_KEYS = [
 
 type EditableKey = (typeof EDITABLE_KEYS)[number];
 
+const INT_KEYS: ReadonlySet<EditableKey> = new Set<EditableKey>([
+  "timeout", "max_retry", "max_size", "desc_length", "name_length",
+]);
+
+const PLATFORM_LABEL: Record<Platform, string> = { douyin: "抖音", tiktok: "TikTok" };
+
+function formFromSettings(settings: AppSettings): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const key of EDITABLE_KEYS) next[key] = settings[key];
+  return next;
+}
+
 export function SettingsPage() {
   const settings = useAppStore((s) => s.settings);
   const refreshSettings = useAppStore((s) => s.refreshSettings);
@@ -28,21 +42,28 @@ export function SettingsPage() {
   const [tab, setTab] = useState<TabKey>("general");
   const [form, setForm] = useState<Record<string, unknown>>({});
   const [ownerUrl, setOwnerUrl] = useState("");
-  const [cookieText, setCookieText] = useState("");
+  const [cookieText, setCookieText] = useState<Record<Platform, string>>({ douyin: "", tiktok: "" });
   const [saving, setSaving] = useState(false);
   const [cookieBusy, setCookieBusy] = useState(false);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
-    if (!settings) return;
-    const next: Record<string, unknown> = {};
-    for (const key of EDITABLE_KEYS) next[key] = settings[key];
-    setForm(next);
+    // Never wipe unsaved edits (e.g. when a cookie save refreshes settings meta).
+    if (!settings || dirtyRef.current) return;
+    setForm(formFromSettings(settings));
     setOwnerUrl(settings.owner_url || "");
   }, [settings]);
 
   const meta = settings?._meta;
   const busy = saving || cookieBusy;
-  const setField = (key: EditableKey, value: unknown) => setForm((prev) => ({ ...prev, [key]: value }));
+  const setField = (key: EditableKey, value: unknown) => {
+    dirtyRef.current = true;
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+  const changeOwnerUrl = (value: string) => {
+    dirtyRef.current = true;
+    setOwnerUrl(value);
+  };
   const boolField = (key: EditableKey) => Boolean(form[key]);
 
   const save = async () => {
@@ -52,12 +73,19 @@ export function SettingsPage() {
       const values: Record<string, unknown> = {};
       for (const key of EDITABLE_KEYS) {
         const value = form[key];
-        if (typeof value === "number" || typeof value === "boolean" || typeof value === "string") {
+        if (INT_KEYS.has(key)) {
+          if (value === null || value === undefined || value === "") continue;
+          const num = Number(value);
+          if (Number.isFinite(num)) values[key] = Math.trunc(num);
+        } else if (typeof value === "number" || typeof value === "boolean" || typeof value === "string") {
           values[key] = value;
         }
       }
-      await api.updateSettings(values, ownerUrl.trim());
-      await refreshSettings();
+      const updated = await api.updateSettings(values, ownerUrl.trim());
+      dirtyRef.current = false;
+      setForm(formFromSettings(updated));
+      setOwnerUrl(updated.owner_url || "");
+      await refreshSettings().catch(() => {});
       setToast("设置已保存");
     } catch (err) {
       setToast(err instanceof Error ? err.message : String(err));
@@ -66,14 +94,15 @@ export function SettingsPage() {
     }
   };
 
-  const saveCookie = async (platform: "douyin" | "tiktok") => {
+  const saveCookie = async (platform: Platform) => {
     if (busy) return;
-    if (!cookieText.trim()) { setToast("请先粘贴 Cookie"); return; }
+    const draft = cookieText[platform].trim();
+    if (!draft) { setToast("请先粘贴 Cookie"); return; }
     setCookieBusy(true);
     try {
-      await api.setCookie(platform, cookieText.trim());
-      setCookieText("");
-      await refreshSettings();
+      await api.setCookie(platform, draft);
+      setCookieText((prev) => ({ ...prev, [platform]: "" }));
+      await refreshSettings().catch(() => {});
       setToast("Cookie 已保存");
     } catch (err) {
       setToast(err instanceof Error ? err.message : String(err));
@@ -82,12 +111,14 @@ export function SettingsPage() {
     }
   };
 
-  const clearCookie = async (platform: "douyin" | "tiktok") => {
+  const clearCookie = async (platform: Platform) => {
     if (busy) return;
+    if (!window.confirm(`确定清除${PLATFORM_LABEL[platform]}的 Cookie 吗？`)) return;
     setCookieBusy(true);
     try {
       await api.clearCookie(platform);
-      await refreshSettings();
+      setCookieText((prev) => ({ ...prev, [platform]: "" }));
+      await refreshSettings().catch(() => {});
       setToast("Cookie 已清除");
     } catch (err) {
       setToast(err instanceof Error ? err.message : String(err));
@@ -201,8 +232,8 @@ export function SettingsPage() {
                 className="textarea"
                 style={{ minHeight: 70 }}
                 placeholder="粘贴 Cookie：sessionid_ss=...; ttwid=...; 或 JSON 对象"
-                value={cookieText}
-                onChange={(e) => setCookieText(e.target.value)}
+                value={cookieText.douyin}
+                onChange={(e) => setCookieText((prev) => ({ ...prev, douyin: e.target.value }))}
               />
               <div className="hero-row">
                 <button className="btn primary" onClick={() => saveCookie("douyin")} disabled={busy}>保存 Cookie</button>
@@ -253,7 +284,7 @@ export function SettingsPage() {
               <input
                 type="text"
                 value={ownerUrl}
-                onChange={(e) => setOwnerUrl(e.target.value)}
+                onChange={(e) => changeOwnerUrl(e.target.value)}
                 placeholder="https://www.douyin.com/user/…"
               />
             </div>
@@ -275,8 +306,8 @@ export function SettingsPage() {
               className="textarea"
               style={{ minHeight: 70 }}
               placeholder="粘贴 TikTok Cookie"
-              value={cookieText}
-              onChange={(e) => setCookieText(e.target.value)}
+              value={cookieText.tiktok}
+              onChange={(e) => setCookieText((prev) => ({ ...prev, tiktok: e.target.value }))}
             />
             <div className="hero-row">
               <button className="btn primary" onClick={() => saveCookie("tiktok")} disabled={busy}>保存 Cookie</button>
@@ -305,7 +336,13 @@ export function SettingsPage() {
           </div>
           <div className="hero-row">
             <button className="btn" onClick={() => openPath(meta?.volume)}>打开数据目录</button>
-            <button className="btn" onClick={() => openPath(`${meta?.volume || ""}/settings.json`)}>打开配置文件</button>
+            <button
+              className="btn"
+              onClick={() => { if (meta?.volume) openPath(`${meta.volume}/settings.json`); }}
+              disabled={!meta?.volume}
+            >
+              打开配置文件
+            </button>
           </div>
         </div>
       )}

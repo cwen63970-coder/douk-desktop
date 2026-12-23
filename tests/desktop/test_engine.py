@@ -495,18 +495,20 @@ def test_get_collects_list_extracts_collects(monkeypatch):
     assert engine._params_ready is True
 
 
-def test_get_collects_list_returns_empty_when_no_raw(monkeypatch):
+@pytest.mark.parametrize("raw", [[], None])
+def test_get_collects_list_raises_when_no_raw(monkeypatch, raw):
     class FakeCollects:
         def __init__(self, parameter):
             pass
 
         async def run(self):
-            return []
+            return raw
 
     engine = _engine(_FakeTK())
     engine.parameter = _FakeParam()
     monkeypatch.setattr(engine_mod, "Collects", FakeCollects)
-    assert asyncio.run(engine.get_collects_list()) == []
+    with pytest.raises(RuntimeError, match="获取收藏夹列表失败"):
+        asyncio.run(engine.get_collects_list())
 
 
 @pytest.mark.parametrize(

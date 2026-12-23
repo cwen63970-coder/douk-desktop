@@ -64,6 +64,7 @@ export function FavoritesPage() {
       setCollects(await api.listCollects());
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      setCollects([]);
       setError(message);
       setToast(message);
     } finally {
@@ -73,6 +74,7 @@ export function FavoritesPage() {
 
   const current = TABS.find((item) => item.key === tab)!;
   const needsDouyinLogin = settings?._meta?.has_douyin_login === false;
+  const settingsError = settings?._meta?.settings_error;
   return (
     <div className="page">
       <div className="page-head">
@@ -97,6 +99,11 @@ export function FavoritesPage() {
         </div>
         <div className="tiny muted">用于「喜欢作品」「收藏作品」；收藏夹和收藏音乐直接使用 Cookie，不需要这个链接。</div>
       </div>
+      {settingsError && (
+        <div className="parsed-row" role="alert">
+          <span className="t-danger">settings.json 已损坏：{settingsError}。请先到设置页修复后再使用收藏与喜欢。</span>
+        </div>
+      )}
       <div className="tabs" role="tablist" aria-label="收藏与喜欢">
         {TABS.map((item) => (
           <button
@@ -140,16 +147,14 @@ export function FavoritesPage() {
             )}
           </div>
         ) : (
-          <div style={{ marginTop: 10 }}>
-            <div className="hero-row">
-              <button className="btn primary" disabled={loading} onClick={() => start(() => api.favoriteAction(tab))}>
-                开始下载{current.label}
-              </button>
-            </div>
-            {(tab === "likes" || tab === "collection") && needsDouyinLogin && (
-              <div className="tiny muted" style={{ marginTop: 6 }}>需要先在设置页保存抖音登录 Cookie</div>
-            )}
+          <div className="hero-row" style={{ marginTop: 10 }}>
+            <button className="btn primary" disabled={loading} onClick={() => start(() => api.favoriteAction(tab))}>
+              开始下载{current.label}
+            </button>
           </div>
+        )}
+        {needsDouyinLogin && (
+          <div className="tiny muted" style={{ marginTop: 6 }}>需要先在设置页保存抖音登录 Cookie</div>
         )}
       </div>
     </div>

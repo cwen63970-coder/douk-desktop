@@ -195,7 +195,10 @@ def create_app(service) -> FastAPI:
 
     @app.get("/api/favorites/collects", dependencies=[Depends(require_token)])
     async def list_collects():
-        return await service.engine.get_collects_list()
+        try:
+            return await service.engine.get_collects_list()
+        except (RuntimeError, ValueError, LinkParseError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/favorites/collects", dependencies=[Depends(require_token)])
     async def download_collect(body: CollectDownloadRequest):

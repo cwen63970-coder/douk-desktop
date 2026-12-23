@@ -215,6 +215,27 @@ def test_busy_guard_returns_409(tmp_path):
         assert service.bridge.get_public()["music"] is False
 
 
+def test_list_collects_returns_items_and_maps_failures_to_400(tmp_path):
+    service, client = _client(tmp_path)
+
+    async def fake_collects():
+        return [{"id": "c1", "name": "默认收藏夹"}]
+
+    service.engine.get_collects_list = fake_collects
+    with client:
+        r = client.get("/api/favorites/collects", headers=HEADERS)
+        assert r.status_code == 200
+        assert r.json() == [{"id": "c1", "name": "默认收藏夹"}]
+
+        async def broken_collects():
+            raise RuntimeError("获取收藏夹列表失败，请检查抖音登录 Cookie 或网络")
+
+        service.engine.get_collects_list = broken_collects
+        r = client.get("/api/favorites/collects", headers=HEADERS)
+        assert r.status_code == 400
+        assert "获取收藏夹列表失败" in r.json()["detail"]
+
+
 def test_settings_noop_skips_engine_reload(tmp_path):
     service, client = _client(tmp_path)
     reloads = []
