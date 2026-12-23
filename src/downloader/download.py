@@ -613,9 +613,11 @@ class Downloader:
         type_: str = _("音乐"),
         **kwargs,
     ) -> None:
+        url = item[key]
+        p = actual_root.with_name(f"{name}.{suffix}")
         if self.check_deal_music(
-            url := item[key],
-            p := actual_root.with_name(f"{name}.{suffix}"),
+            url,
+            p,
             switch,
         ):
             tasks.append(
@@ -630,6 +632,18 @@ class Downloader:
                     id_,
                     suffix,
                 )
+            )
+        elif all((switch or self.music, url, self.is_exists(p))):
+            show = _("【{type}】{name}").format(type=type_, name=name)
+            self._emit_event(
+                {
+                    "type": "file",
+                    "status": "skip",
+                    "id": id_,
+                    "show": show,
+                    "reason": "exists",
+                    "role": self._role_for_show(show),
+                }
             )
 
     def download_cover(

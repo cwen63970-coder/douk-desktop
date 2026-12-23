@@ -375,3 +375,76 @@ def test_download_video_skip_emits_recorded_or_exists(tmp_path):
         }]
 
     asyncio.run(scenario())
+
+
+def test_download_music_existing_file_emits_skip_event(tmp_path):
+    seen = []
+    d = _bare(seen.append)
+    d.music = True
+    actual_root = tmp_path / "song"
+    actual_root.with_name("song.mp3").write_bytes(b"x")
+    tasks = []
+    d.download_music(
+        tasks,
+        "song",
+        "m1",
+        {"music_url": "https://example.invalid/a"},
+        tmp_path / "tmp",
+        actual_root,
+    )
+    expected_show = _("【{type}】{name}").format(type=_("音乐"), name="song")
+    assert tasks == []
+    assert expected_show.startswith(f"【{_('音乐')}】")
+    assert seen == [{
+        "type": "file",
+        "status": "skip",
+        "id": "m1",
+        "show": expected_show,
+        "reason": "exists",
+        "role": "aux",
+    }]
+    assert set(seen[0]) == {"type", "status", "id", "show", "reason", "role"}
+
+
+def test_download_music_appends_task_when_missing(tmp_path):
+    seen = []
+    d = _bare(seen.append)
+    d.music = True
+    tasks = []
+    temp_root = tmp_path / "tmp"
+    actual_root = tmp_path / "out" / "song"
+    d.download_music(
+        tasks,
+        "song",
+        "m1",
+        {"music_url": "https://example.invalid/a"},
+        temp_root,
+        actual_root,
+    )
+    expected_show = _("【{type}】{name}").format(type=_("音乐"), name="song")
+    assert tasks == [(
+        "https://example.invalid/a",
+        temp_root.with_name("song.mp3"),
+        actual_root.with_name("song.mp3"),
+        expected_show,
+        "m1",
+        "mp3",
+    )]
+    assert seen == []
+
+
+def test_download_music_disabled_appends_nothing(tmp_path):
+    seen = []
+    d = _bare(seen.append)
+    d.music = False
+    tasks = []
+    d.download_music(
+        tasks,
+        "song",
+        "m1",
+        {"music_url": "https://example.invalid/a"},
+        tmp_path / "tmp",
+        tmp_path / "out" / "song",
+    )
+    assert tasks == []
+    assert seen == []
