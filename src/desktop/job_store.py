@@ -119,7 +119,7 @@ class JobStore:
             rows = self._conn.execute(
                 "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
             ).fetchall()
-            return [self._decode_job(r) for r in rows]
+            return [job for r in rows if (job := self._decode_job(r)) is not None]
 
     def add_items(self, job_id: str, items: list[dict[str, Any]]) -> None:
         now = _now()
@@ -193,6 +193,14 @@ class JobStore:
                     "UPDATE job_items SET status='failed', reason='interrupted', updated_at=? WHERE job_id=? AND status IN ('pending','running')",
                     (now, job_id),
                 )
+                self._conn.execute(
+                    """UPDATE jobs SET
+                         success=(SELECT COUNT(*) FROM job_items WHERE job_id=? AND status='done'),
+                         skipped=(SELECT COUNT(*) FROM job_items WHERE job_id=? AND status='skipped'),
+                         failed=(SELECT COUNT(*) FROM job_items WHERE job_id=? AND status='failed')
+                       WHERE id=?""",
+                    (job_id, job_id, job_id, job_id),
+                )
             self._conn.commit()
 
     def upsert_work(self, work: dict[str, Any]) -> None:
@@ -238,8 +246,9 @@ class JobStore:
             sql += " AND media_type=?"
             args.append(media_type)
         if query:
-            sql += " AND (title LIKE ? OR author LIKE ?)"
-            args.extend([f"%{query}%", f"%{query}%"])
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sql += " AND (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')"
+            args.extend([f"%{escaped}%", f"%{escaped}%"])
         sql += " ORDER BY save_time DESC, rowid DESC LIMIT ?"
         args.append(limit)
         with self._lock:
@@ -254,13 +263,13 @@ class JobStore:
         today = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
             saved = self._conn.execute(
-                "SELECT COUNT(*) FROM job_items WHERE status='done' AND substr(updated_at,1,10)=?", (today,)
+                "SELECT COUNT(DISTINCT aweme_id) FROM job_items WHERE status='done' AND substr(updated_at,1,10)=?", (today,)
             ).fetchone()[0]
             in_progress = self._conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','parsing','collecting','running')"
             ).fetchone()[0]
             needs = self._conn.execute(
                 """SELECT COUNT(*) FROM job_items i JOIN jobs j ON i.job_id=j.id
-                   WHERE i.status='failed' AND j.status IN ('partial','failed')"""
+                   WHERE i.status='failed' AND j.status IN ('partial','failed','cancelled')"""
             ).fetchone()[0]
         return {"saved": int(saved), "in_progress": int(in_progress), "needs_attention": int(needs)}
