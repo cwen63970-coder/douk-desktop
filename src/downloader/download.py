@@ -1,4 +1,10 @@
-from asyncio import CancelledError, Event as AsyncEvent, Semaphore, gather
+from asyncio import (
+    CancelledError,
+    Event as AsyncEvent,
+    Semaphore,
+    ensure_future,
+    gather,
+)
 from datetime import datetime
 from pathlib import Path
 from shutil import move
@@ -97,7 +103,7 @@ class Downloader:
         self.ffmpeg: "FFMPEG" = params.ffmpeg
         self.cache: Path = params.cache
         self.truncate: int = params.truncate
-        self.event_hook = None  # Callable[[dict], None] | None
+        self.event_hook: Callable[[dict], None] | None = None
         self.cancel_event: AsyncEvent | None = None
         self.general_progress_object: Callable[..., Progress | FakeProgress] = (
             self.init_general_progress(
@@ -114,6 +120,14 @@ class Downloader:
 
     def _is_cancelled(self) -> bool:
         return bool(self.cancel_event is not None and self.cancel_event.is_set())
+
+    @staticmethod
+    def _role_for_show(show: str) -> str:
+        if show.startswith(("【封面】", "【动图】")) or show.startswith(
+            f"【{_('音乐')}】"
+        ):
+            return "aux"
+        return "main"
 
     def init_general_progress(
         self,
@@ -402,13 +416,20 @@ class Downloader:
                         "id": id_,
                         "show": show,
                         "reason": "download_failed",
+                        "role": self._role_for_show(show),
                     }
                 )
             return ok
 
         with progress:
-            tasks = [_tracked(task) for task in tasks]
-            await gather(*tasks)
+            pending = [ensure_future(_tracked(task)) for task in tasks]
+            try:
+                await gather(*pending)
+            except BaseException:
+                for item in pending:
+                    item.cancel()
+                await gather(*pending, return_exceptions=True)
+                raise
 
     def deal_folder_path(
         self,
@@ -451,7 +472,16 @@ class Downloader:
                     type=type_, name=name
                 )
             )
-            self._emit_event({"type": "file", "status": "fail", "id": id_, "show": f"【{type_}】{name}", "reason": "no_url"})
+            self._emit_event(
+                {
+                    "type": "file",
+                    "status": "fail",
+                    "id": id_,
+                    "show": f"【{type_}】{name}",
+                    "reason": "no_url",
+                    "role": "main",
+                }
+            )
             return
         for index, img in enumerate(
             item["downloads"],
@@ -464,7 +494,16 @@ class Downloader:
                         type=type_, name=name
                     )
                 )
-                self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "recorded"})
+                self._emit_event(
+                    {
+                        "type": "file",
+                        "status": "skip",
+                        "id": id_,
+                        "show": f"【{type_}】{name}",
+                        "reason": "recorded",
+                        "role": "main",
+                    }
+                )
                 break
             elif self.is_exists(p := actual_root.with_name(f"{name}_{index}.{suffix}")):
                 self.log.info(
@@ -474,7 +513,16 @@ class Downloader:
                 )
                 self.log.info(f"文件路径: {p.resolve()}", False)
                 skipped.add(id_)
-                self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "exists"})
+                self._emit_event(
+                    {
+                        "type": "file",
+                        "status": "skip",
+                        "id": id_,
+                        "show": f"【{type_}】{name}",
+                        "reason": "exists",
+                        "role": "main",
+                    }
+                )
                 continue
             tasks.append(
                 (
@@ -505,7 +553,16 @@ class Downloader:
                     type=type_, name=name
                 )
             )
-            self._emit_event({"type": "file", "status": "fail", "id": id_, "show": f"【{type_}】{name}", "reason": "no_url"})
+            self._emit_event(
+                {
+                    "type": "file",
+                    "status": "fail",
+                    "id": id_,
+                    "show": f"【{type_}】{name}",
+                    "reason": "no_url",
+                    "role": "main",
+                }
+            )
             return
         if await self.is_skip(
             id_,
@@ -519,7 +576,16 @@ class Downloader:
                 )
             )
             self.log.info(f"文件路径: {p.resolve()}", False)
-            self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "recorded_or_exists"})
+            self._emit_event(
+                {
+                    "type": "file",
+                    "status": "skip",
+                    "id": id_,
+                    "show": f"【{type_}】{name}",
+                    "reason": "recorded_or_exists",
+                    "role": "main",
+                }
+            )
             skipped.add(id_)
             return
         tasks.append(
@@ -707,6 +773,7 @@ class Downloader:
                                 "id": id_,
                                 "show": show,
                                 "reason": "size_limit",
+                                "role": self._role_for_show(show),
                             }
                         )
                         return True
@@ -794,6 +861,7 @@ class Downloader:
                 "show": show,
                 "path": str(actual.resolve()),
                 "size": content,
+                "role": self._role_for_show(show),
             }
         )
         return True
