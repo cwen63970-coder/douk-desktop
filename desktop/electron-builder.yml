@@ -1,0 +1,18 @@
+appId: com.douk.desktop
+productName: DouK Desktop
+copyright: "GNU GPL-3.0-only; based on JoeanAmier/TikTokDownloader"
+directories:
+  output: ../../build/electron-dist
+files:
+  - electron/**/*
+  - renderer/dist/**/*
+  - package.json
+extraResources:
+  - from: ../../build/sidecar
+    to: sidecar
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  artifactName: DouK-Desktop-${version}-portable.${ext}
