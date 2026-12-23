@@ -59,6 +59,11 @@ class DesktopTikTok(TikTok):
         data = await self.extractor.run(raw, None, "music")
         if not data:
             return
+        # Music items only carry title/author; fill the keys JobManager reads.
+        for item in data:
+            item.setdefault("type", "音乐")
+            item.setdefault("nickname", item.get("author") or "")
+            item.setdefault("desc", item.get("title") or "")
         self._notify_items(data)
         await self.downloader.run(data, type_="music")
 
@@ -87,22 +92,20 @@ class Engine:
     async def start(self) -> None:
         UiLogger.bus = self.bus
         if self.db is None:
-            self.db = Database()
-            await self.db.__aenter__()
+            db = Database()
+            await db.__aenter__()
+            self.db = db
             self._db_entered = True
         await self.reload()
 
     async def reload(self) -> None:
-        if self.parameter is not None:
-            try:
-                await self.parameter.close_client()
-            except Exception:
-                pass
+        # Build everything into locals first: if anything raises, the previous
+        # parameter / tk (and its open HTTP client) stay intact and usable.
         settings = Settings(self.bridge.volume, self.console)
         values = settings.read()
         cookie = Cookie(settings, self.console)
         recorder = DownloadRecorder(self.db, True, self.console)
-        self.parameter = Parameter(
+        parameter = Parameter(
             settings,
             cookie,
             logger=UiLogger,
@@ -110,9 +113,24 @@ class Engine:
             **values,
             recorder=recorder,
         )
-        self.parameter.set_headers_cookie()
-        self.parameter.CLEANER.set_rule(TEXT_REPLACEMENT, True)
-        self.tk = DesktopTikTok(self.parameter, self.db)
+        try:
+            parameter.set_headers_cookie()
+            parameter.CLEANER.set_rule(TEXT_REPLACEMENT, True)
+            tk = DesktopTikTok(parameter, self.db)
+        except BaseException:
+            try:
+                await parameter.close_client()
+            except Exception:
+                pass
+            raise
+        previous = self.parameter
+        if previous is not None:
+            try:
+                await previous.close_client()
+            except Exception:
+                pass
+        self.parameter = parameter
+        self.tk = tk
         self._params_ready = False
 
     async def ensure_params(self) -> None:
@@ -120,8 +138,17 @@ class Engine:
             return
         try:
             await self.parameter.update_params()
-        except Exception:
-            pass
+        except Exception as exc:
+            bus = UiLogger.bus or getattr(self, "bus", None)
+            if bus is not None:
+                bus.publish(
+                    {
+                        "type": "log",
+                        "level": "warning",
+                        "message": f"更新抖音参数失败: {exc!r}",
+                        "output": True,
+                    }
+                )
         self._params_ready = True
 
     async def execute(self, job: dict, hooks) -> list[dict]:
@@ -136,16 +163,16 @@ class Engine:
             "dynamic_cover": tk.downloader.dynamic_cover,
             "static_cover": tk.downloader.static_cover,
         }
-        if options.get("quality") in ("original", "highest"):
-            tk.extractor.original_quality = options["quality"] == "original"
-        for key in ("music", "dynamic_cover", "static_cover"):
-            if isinstance(options.get(key), bool):
-                setattr(tk.downloader, key, options[key])
-        tk.current_items = []
-        tk.items_callback = hooks.on_items
-        tk.downloader.event_hook = hooks.on_file_event
-        tk.downloader.cancel_event = hooks.cancel_event
         try:
+            if options.get("quality") in ("original", "highest"):
+                tk.extractor.original_quality = options["quality"] == "original"
+            for key in ("music", "dynamic_cover", "static_cover"):
+                if isinstance(options.get(key), bool):
+                    setattr(tk.downloader, key, options[key])
+            tk.current_items = []
+            tk.items_callback = hooks.on_items
+            tk.downloader.event_hook = hooks.on_file_event
+            tk.downloader.cancel_event = hooks.cancel_event
             kind = job["kind"]
             tiktok = job["platform"] == "tiktok"
             if kind == "detail":
@@ -183,6 +210,8 @@ class Engine:
         return list(tk.current_items)
 
     async def get_collects_list(self) -> list[dict]:
+        if self.tk is None or self.parameter is None:
+            raise RuntimeError("engine not started")
         await self.ensure_params()
         raw = await Collects(self.parameter).run()
         if not raw:
@@ -196,6 +225,8 @@ class Engine:
             except Exception:
                 pass
             self.parameter = None
+        self.tk = None
+        self._params_ready = False
         if self.db is not None and self._db_entered:
             try:
                 await self.db.close()
