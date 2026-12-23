@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
 
-__all__ = ["EDITABLE_SCHEMA", "SettingsBridge", "SettingsError"]
+__all__ = ["ALLOWED_PLATFORMS", "EDITABLE_SCHEMA", "SettingsBridge", "SettingsError"]
 
 EDITABLE_SCHEMA: dict[str, type] = {
     "root": str,
@@ -89,13 +90,35 @@ class SettingsBridge:
     def read_all(self) -> dict[str, Any]:
         if not self.path.exists():
             return {}
-        text = self.path.read_text(encoding="utf-8-sig")
+        try:
+            text = self.path.read_text(encoding="utf-8-sig")
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise SettingsError("settings.json 格式错误，请检查 JSON 格式") from exc
         if not text.strip():
             return {}
-        return json.loads(text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SettingsError("settings.json 格式错误，请检查 JSON 格式") from exc
+        if not isinstance(data, dict):
+            raise SettingsError("settings.json 格式错误，请检查 JSON 格式")
+        return data
 
     def get_public(self) -> dict[str, Any]:
-        raw = self.read_all()
+        try:
+            raw = self.read_all()
+        except SettingsError as exc:
+            broken: dict[str, Any] = {key: None for key in EDITABLE_SCHEMA}
+            broken["owner_url"] = ""
+            broken["_meta"] = {
+                "volume": str(self.volume),
+                "has_douyin_cookie": False,
+                "has_douyin_login": False,
+                "has_tiktok_cookie": False,
+                "has_tiktok_login": False,
+                "settings_error": str(exc),
+            }
+            return broken
         out: dict[str, Any] = {key: raw.get(key) for key in EDITABLE_SCHEMA}
         douyin_cookie = _cookie_map(raw.get("cookie"))
         tiktok_cookie = _cookie_map(raw.get("cookie_tiktok"))
@@ -128,6 +151,8 @@ class SettingsBridge:
             clean[key] = value
         if "storage_format" in clean and clean["storage_format"] not in ("", "csv", "xlsx", "sql"):
             raise SettingsError("storage_format 仅支持 '' / csv / xlsx / sql")
+        if not clean:
+            return self.get_public()
         raw = self.read_all()
         raw.update(clean)
         self._write(raw)
@@ -148,6 +173,11 @@ class SettingsBridge:
         raw = self.read_all()
         raw["cookie" if platform == "douyin" else "cookie_tiktok"] = ""
         self._write(raw)
+        # The .bak copy made by _write still holds the session cookie in plaintext.
+        try:
+            self.path.with_name("settings.json.bak").unlink()
+        except FileNotFoundError:
+            pass
         return self.get_public()
 
     def set_owner_url(self, url: str) -> dict[str, Any]:
@@ -155,7 +185,12 @@ class SettingsBridge:
         owner = raw.get("owner_url")
         if not isinstance(owner, dict):
             owner = {"mark": "", "url": "", "uid": "", "sec_uid": "", "nickname": ""}
-        owner = {**owner, "url": (url or "").strip()}
+        owner = {**owner}
+        new_url = (url or "").strip()
+        if owner.get("url", "") != new_url:
+            for field in ("mark", "uid", "sec_uid", "nickname"):
+                owner[field] = ""
+        owner["url"] = new_url
         raw["owner_url"] = owner
         self._write(raw)
         return self.get_public()
@@ -168,5 +203,16 @@ class SettingsBridge:
             newline = "\r\n" if b"\r\n" in existing else "\n"
             shutil.copy2(self.path, self.path.with_name("settings.json.bak"))
         body = json.dumps(data, ensure_ascii=False, indent=4).replace("\n", newline)
-        with open(self.path, "w", encoding="utf-8-sig", newline="") as handle:
-            handle.write(body)
+        tmp = self.path.with_name("settings.json.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8-sig", newline="") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise

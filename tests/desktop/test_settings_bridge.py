@@ -1,9 +1,10 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from src.desktop.settings_bridge import SettingsBridge, SettingsError
+from src.desktop.settings_bridge import EDITABLE_SCHEMA, SettingsBridge, SettingsError
 
 
 def _make_volume(tmp_path: Path) -> Path:
@@ -74,3 +75,115 @@ def test_set_cookie_parsing_and_owner_url(tmp_path):
     assert public["owner_url"] == "https://www.douyin.com/user/MS4wLjABAAAA_test"
     public = bridge.clear_cookie("douyin")
     assert public["_meta"]["has_douyin_cookie"] is False
+
+
+def _write_json(path: Path, data) -> None:
+    raw = json.dumps(data, ensure_ascii=False, indent=4).replace("\n", "\r\n")
+    path.write_bytes(b"\xef\xbb\xbf" + raw.encode("utf-8"))
+
+
+def test_corrupt_json_raises_and_public_returns_fallback(tmp_path):
+    (tmp_path / "settings.json").write_bytes(b"\xef\xbb\xbf{not valid json")
+    bridge = SettingsBridge(tmp_path)
+    with pytest.raises(SettingsError):
+        bridge.read_all()
+    public = bridge.get_public()
+    assert all(public[key] is None for key in EDITABLE_SCHEMA)
+    assert public["owner_url"] == ""
+    meta = public["_meta"]
+    assert meta["volume"] == str(tmp_path)
+    assert meta["has_douyin_cookie"] is False
+    assert meta["has_douyin_login"] is False
+    assert meta["has_tiktok_cookie"] is False
+    assert meta["has_tiktok_login"] is False
+    assert "格式错误" in meta["settings_error"]
+
+
+def test_non_dict_json_is_rejected(tmp_path):
+    bridge = SettingsBridge(tmp_path)
+    (tmp_path / "settings.json").write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(SettingsError):
+        bridge.read_all()
+    (tmp_path / "settings.json").write_text('"scalar"', encoding="utf-8")
+    with pytest.raises(SettingsError):
+        bridge.read_all()
+
+
+def test_invalid_utf8_raises_settings_error(tmp_path):
+    (tmp_path / "settings.json").write_bytes(b"\xff\xfe\x00broken")
+    bridge = SettingsBridge(tmp_path)
+    with pytest.raises(SettingsError):
+        bridge.read_all()
+
+
+def test_update_is_atomic_and_backup_holds_previous_content(tmp_path):
+    volume = _make_volume(tmp_path)
+    bridge = SettingsBridge(volume)
+    bridge.update({"music": True})
+    assert not (volume / "settings.json.tmp").exists()
+    backup = json.loads((volume / "settings.json.bak").read_bytes().decode("utf-8-sig"))
+    assert backup["music"] is False
+    assert backup["folder_mode"] is True
+
+
+def test_write_failure_leaves_original_and_cleans_tmp(tmp_path, monkeypatch):
+    volume = _make_volume(tmp_path)
+    bridge = SettingsBridge(volume)
+    original = (volume / "settings.json").read_bytes()
+
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        bridge.update({"music": True})
+    assert not (volume / "settings.json.tmp").exists()
+    assert (volume / "settings.json").read_bytes() == original
+
+
+def test_clear_cookie_removes_backup_holding_cookie(tmp_path):
+    volume = _make_volume(tmp_path)
+    bridge = SettingsBridge(volume)
+    public = bridge.clear_cookie("douyin")
+    assert public["_meta"]["has_douyin_cookie"] is False
+    assert not (volume / "settings.json.bak").exists()
+    assert "sessionid_ss" not in (volume / "settings.json").read_text(encoding="utf-8-sig")
+
+
+def test_empty_update_does_not_write_or_rotate_backup(tmp_path):
+    volume = _make_volume(tmp_path)
+    bridge = SettingsBridge(volume)
+    before = (volume / "settings.json").read_bytes()
+    out = bridge.update({})
+    assert out["folder_mode"] is True
+    assert (volume / "settings.json").read_bytes() == before
+    assert not (volume / "settings.json.bak").exists()
+
+
+def test_set_owner_url_resets_derived_fields_only_on_change(tmp_path):
+    volume = _make_volume(tmp_path)
+    data = json.loads((volume / "settings.json").read_bytes().decode("utf-8-sig"))
+    data["owner_url"] = {
+        "mark": "old-mark",
+        "url": "https://www.douyin.com/user/OLD",
+        "uid": "1",
+        "sec_uid": "sec",
+        "nickname": "old-nick",
+    }
+    _write_json(volume / "settings.json", data)
+    bridge = SettingsBridge(volume)
+    bridge.set_owner_url("https://www.douyin.com/user/NEW")
+    saved = bridge.read_all()["owner_url"]
+    assert saved["url"] == "https://www.douyin.com/user/NEW"
+    assert saved["mark"] == ""
+    assert saved["uid"] == ""
+    assert saved["sec_uid"] == ""
+    assert saved["nickname"] == ""
+    # Same URL again keeps derived metadata.
+    data = bridge.read_all()
+    data["owner_url"].update({"mark": "new-mark", "nickname": "new-nick"})
+    _write_json(volume / "settings.json", data)
+    bridge.set_owner_url("https://www.douyin.com/user/NEW")
+    saved = bridge.read_all()["owner_url"]
+    assert saved["mark"] == "new-mark"
+    assert saved["nickname"] == "new-nick"
