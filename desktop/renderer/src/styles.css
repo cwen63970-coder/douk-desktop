@@ -186,7 +186,7 @@ input, select, textarea { font: inherit; color: var(--text); }
 .option-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 8px 0; border-top: 1px solid var(--border); cursor: default; }
 .option-row:first-of-type { border-top: 0; padding-top: 0; }
 .option-row + .option-row { border-top: 1px solid var(--border); }
-.option-row:last-of-type { padding-bottom: 0; }
+.option-row:last-child { padding-bottom: 0; }
 .option-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .option-title { font-size: 12px; font-weight: 600; }
 .option-desc { font-size: 11px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }

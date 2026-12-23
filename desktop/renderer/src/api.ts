@@ -1,5 +1,16 @@
 import type { AppSettings, Job, JobItem, ParsedLink, RuntimeConfig, Stats, Work } from "./types";
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    Object.setPrototypeOf(this, ApiError.prototype);
+  }
+}
+
 let configPromise: Promise<RuntimeConfig> | null = null;
 let cachedConfig: RuntimeConfig | null = null;
 
@@ -50,9 +61,37 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     } catch (err) {
       // ignore parse error
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return res.json() as Promise<T>;
+}
+
+/**
+ * Best-effort settings flush for page unload / unmount. Uses keepalive so the
+ * browser can finish the request after the page goes away; never rejects.
+ */
+export function updateSettingsKeepalive(
+  values: Record<string, unknown>,
+  ownerUrl?: string | null,
+): Promise<void> {
+  if (!cachedConfig) return Promise.resolve();
+  const { port, token } = cachedConfig;
+  try {
+    return fetch(`http://127.0.0.1:${port}/api/settings`, {
+      method: "PUT",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Desktop-Token": token,
+      },
+      body: JSON.stringify({ values, owner_url: ownerUrl ?? null }),
+    }).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch (err) {
+    return Promise.resolve();
+  }
 }
 
 export const api = {

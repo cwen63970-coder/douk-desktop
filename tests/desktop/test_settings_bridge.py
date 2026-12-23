@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -186,6 +187,22 @@ def test_update_rejects_non_string_cli_keys(tmp_path, key, bad):
     bridge = SettingsBridge(_make_volume(tmp_path))
     with pytest.raises(SettingsError):
         bridge.update({key: bad})
+
+
+def test_editable_keys_match_renderer():
+    repo_root = Path(__file__).resolve().parents[2]
+    source = (
+        repo_root / "desktop" / "renderer" / "src" / "lib" / "settings.ts"
+    ).read_text(encoding="utf-8")
+    match = re.search(
+        r"export const EDITABLE_KEYS = \[(.*?)\] as const;",
+        source,
+        re.DOTALL,
+    )
+    assert match is not None
+    keys = re.findall(r'"([^"]+)"', match.group(1))
+    assert len(keys) == len(set(keys))
+    assert set(keys) == set(EDITABLE_SCHEMA.keys())
 
 
 def test_set_owner_url_resets_derived_fields_only_on_change(tmp_path):

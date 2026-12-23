@@ -42,6 +42,14 @@ export const INT_KEYS: ReadonlySet<string> = new Set<string>([
   "max_pages",
 ]);
 
+// Clearing these fields in the UI must not write an empty string to settings.json,
+// because the engine treats empty values as invalid and falls back to defaults anyway.
+const STRING_DEFAULTS: Partial<Record<EditableKey, string>> = {
+  date_format: "%Y-%m-%d %H:%M:%S",
+  name_format: "create_time type nickname desc",
+  folder_name: "Download",
+};
+
 export function buildSettingsPayload(form: Record<string, unknown>): Record<string, unknown> {
   const payload: Record<string, unknown> = {};
   for (const key of EDITABLE_KEYS) {
@@ -52,22 +60,137 @@ export function buildSettingsPayload(form: Record<string, unknown>): Record<stri
       if (!Number.isFinite(num)) continue;
       payload[key] = Math.trunc(num);
     } else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-      payload[key] = value;
+      const fallback = STRING_DEFAULTS[key];
+      if (typeof value === "string" && value.trim() === "" && fallback !== undefined) {
+        payload[key] = fallback;
+      } else {
+        payload[key] = value;
+      }
     }
   }
   return payload;
 }
 
-const SAMPLE_CREATE_TIME = "2026-07-10 01.52.01";
+const NAME_KEYS = ["id", "desc", "create_time", "nickname", "uid", "mark", "type"] as const;
+const NAME_KEY_SET: ReadonlySet<string> = new Set<string>(NAME_KEYS);
+const DEFAULT_NAME_FORMAT = ["create_time", "type", "nickname", "desc"];
+const DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S";
+
+const SAMPLE_CREATE_TIME = { year: 2026, month: 7, day: 10, hour: 1, minute: 52, second: 1 };
 const SAMPLE_TYPE = "图集";
 const SAMPLE_NICKNAME = "Tsuki";
 const SAMPLE_DESC = "婚纱都被你弄脏了";
-const DEFAULT_NAME_FORMAT = "create_time type nickname desc";
+const SAMPLE_ID = "7660587505700185576";
+const SAMPLE_UID = "98280364053163";
+const SAMPLE_MARK = "";
 
-function parseDescLength(raw: unknown): number {
-  if (raw === null || raw === undefined || raw === "") return 64;
+const ILLEGAL_SPLIT_RE = /[/\\|<>"?:*\x00-\x1F\x7F]/;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+// Mirrors Python's strftime for the directives the desktop exposes; unknown
+// directives are kept verbatim.
+function formatSampleDate(dateFormat: string): string {
+  const parts = new Map<string, string>([
+    ["Y", String(SAMPLE_CREATE_TIME.year)],
+    ["y", pad2(SAMPLE_CREATE_TIME.year % 100)],
+    ["m", pad2(SAMPLE_CREATE_TIME.month)],
+    ["d", pad2(SAMPLE_CREATE_TIME.day)],
+    ["H", pad2(SAMPLE_CREATE_TIME.hour)],
+    ["M", pad2(SAMPLE_CREATE_TIME.minute)],
+    ["S", pad2(SAMPLE_CREATE_TIME.second)],
+    ["%", "%"],
+  ]);
+  let out = "";
+  for (let i = 0; i < dateFormat.length; i += 1) {
+    const char = dateFormat[i];
+    if (char === "%" && i + 1 < dateFormat.length) {
+      const code = dateFormat[i + 1];
+      const replacement = parts.get(code);
+      out += replacement !== undefined ? replacement : `%${code}`;
+      i += 1;
+    } else {
+      out += char;
+    }
+  }
+  return out;
+}
+
+// Approximation of upstream tools.truncate.is_chinese_char: CJK ideographs are
+// double-width, everything else is single-width.
+function charWidth(char: string): number {
+  const cp = char.codePointAt(0) ?? 0;
+  if (
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0x20000 && cp <= 0x2ebef)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function truncateWidth(text: string, length: number): string {
+  let count = 0;
+  let result = "";
+  for (const char of text) {
+    count += charWidth(char);
+    if (count > length) break;
+    result += char;
+  }
+  return result;
+}
+
+// Port of upstream tools.truncate.beautify_string.
+function beautifyString(text: string, length: number): string {
+  let count = 0;
+  let exceeded = false;
+  for (const char of text) {
+    count += charWidth(char);
+    if (count > length) {
+      exceeded = true;
+      break;
+    }
+  }
+  if (!exceeded) return text;
+  const half = Math.floor(length / 2);
+  const start = truncateWidth(text, half);
+  const reversedEnd = truncateWidth(Array.from(text).reverse().join(""), half);
+  const end = Array.from(reversedEnd).reverse().join("");
+  return `${start}...${end}`;
+}
+
+// Approximation of upstream tools.cleaner.Cleaner.filter_name.
+function filterName(text: string): string {
+  return text
+    .replace(/:/g, ".")
+    .replace(/[\x00-\x1F\x7F]/g, "")
+    .replace(/[/\\|<>"?*]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "");
+}
+
+function parseNameFormat(raw: unknown): string[] {
+  const text = typeof raw === "string" ? raw : "";
+  const tokens = text.trim().split(" ");
+  if (tokens.every((token) => NAME_KEY_SET.has(token))) return tokens;
+  return [...DEFAULT_NAME_FORMAT];
+}
+
+function parseSplit(raw: unknown): string {
+  if (raw === null || raw === undefined) return "-";
+  const separator = String(raw);
+  return ILLEGAL_SPLIT_RE.test(separator) ? "-" : separator;
+}
+
+function parseWidth(raw: unknown, fallback: number): number {
+  if (raw === null || raw === undefined || raw === "") return fallback;
   const num = Number(raw);
-  if (!Number.isFinite(num)) return 64;
+  if (!Number.isFinite(num)) return fallback;
   return Math.max(0, Math.trunc(num));
 }
 
@@ -79,35 +202,34 @@ export interface NamePreview {
 }
 
 export function buildNamePreview(form: Record<string, unknown>, volume: string): NamePreview {
-  const descLength = parseDescLength(form.desc_length);
-  const desc = SAMPLE_DESC.slice(0, descLength);
-  const rawFormat = typeof form.name_format === "string" ? form.name_format.trim() : "";
-  const format = rawFormat || DEFAULT_NAME_FORMAT;
-  const separator =
-    form.split === null || form.split === undefined ? "-" : String(form.split);
-  const tokens = format
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((token) => {
-      switch (token) {
-        case "create_time":
-          return SAMPLE_CREATE_TIME;
-        case "type":
-          return SAMPLE_TYPE;
-        case "nickname":
-          return SAMPLE_NICKNAME;
-        case "desc":
-          return desc;
-        default:
-          return token;
-      }
-    });
-  const name = tokens.join(separator);
+  const descLength = parseWidth(form.desc_length, 64);
+  const nameLength = parseWidth(form.name_length, 128);
+
+  const rawDateFormat = typeof form.date_format === "string" ? form.date_format : "";
+  const dateFormat = rawDateFormat.trim() ? rawDateFormat : DEFAULT_DATE_FORMAT;
+
+  const data: Record<string, string> = {
+    id: SAMPLE_ID,
+    desc: beautifyString(SAMPLE_DESC, descLength),
+    create_time: formatSampleDate(dateFormat),
+    nickname: SAMPLE_NICKNAME,
+    uid: SAMPLE_UID,
+    mark: SAMPLE_MARK,
+    type: SAMPLE_TYPE,
+  };
+
+  const nameKeys = parseNameFormat(form.name_format);
+  const separator = parseSplit(form.split);
+  const joined = nameKeys.map((key) => data[key] ?? "").join(separator);
+  // Upstream generate_detail_name falls back to the work id when the filtered name is empty.
+  const cleanedName = filterName(joined) || SAMPLE_ID;
+  const name = beautifyString(cleanedName, nameLength);
+
+  const rawFolderName = typeof form.folder_name === "string" ? form.folder_name : "";
+  const folderName = filterName(rawFolderName) || "Download";
   const folderMode = Boolean(form.folder_mode);
   const rootRaw = typeof form.root === "string" ? form.root.trim() : "";
   const root = rootRaw || volume;
-  const folderName =
-    (typeof form.folder_name === "string" ? form.folder_name.trim() : "") || "Download";
   const dirs = folderMode ? [folderName, name] : [folderName];
   const file = folderMode ? `${name}/${name}_1.jpeg` : `${name}_1.jpeg`;
   return { root, dirs, file, folderMode };

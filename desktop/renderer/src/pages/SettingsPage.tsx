@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import { useEffect, useId, useRef, useState } from "react";
+import { ApiError, api, updateSettingsKeepalive } from "../api";
 import { Toggle } from "../components/Toggle";
 import { useAppStore } from "../store";
 import type { AppSettings, SettingsMeta } from "../types";
@@ -26,6 +26,13 @@ const PLATFORM_LABEL: Record<Platform, string> = { douyin: "抖音", tiktok: "Ti
 
 const DEBOUNCE_MS = 700;
 const BUSY_RETRY_MS = 3000;
+
+// Upstream defaults for booleans that are true when settings.json omits them.
+const BOOL_DEFAULTS: Partial<Record<EditableKey, boolean>> = {
+  download: true,
+  douyin_platform: true,
+  tiktok_platform: true,
+};
 
 type SaveStatus =
   | { kind: "saved" }
@@ -57,10 +64,12 @@ function previewLines(preview: NamePreview): string {
 }
 
 function NumberInput({
+  id,
   value,
   min,
   onChange,
 }: {
+  id?: string;
   value: number;
   min: number;
   onChange: (value: number) => void;
@@ -70,6 +79,7 @@ function NumberInput({
   const [draft, setDraft] = useState<string | null>(null);
   return (
     <input
+      id={id}
       type="number"
       min={min}
       value={draft ?? String(value)}
@@ -100,10 +110,12 @@ function TextField({
   onChange: (value: string) => void;
   placeholder?: string;
 }) {
+  const id = useId();
   return (
     <div className="field">
-      <label>{label}</label>
+      <label htmlFor={id}>{label}</label>
       <input
+        id={id}
         type="text"
         value={value}
         placeholder={placeholder}
@@ -127,10 +139,11 @@ function NumberField({
   min: number;
   onChange: (value: number) => void;
 }) {
+  const id = useId();
   return (
     <div className="field">
-      <label>{label}</label>
-      <NumberInput value={value} min={min} onChange={onChange} />
+      <label htmlFor={id}>{label}</label>
+      <NumberInput id={id} value={value} min={min} onChange={onChange} />
       {hint && <span className="hint">{hint}</span>}
     </div>
   );
@@ -231,8 +244,7 @@ export function SettingsPage() {
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+    const clearTimers = () => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -240,6 +252,30 @@ export function SettingsPage() {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
+      }
+    };
+    const flush = () => {
+      if (!dirtyRef.current) return;
+      clearTimers();
+      void updateSettingsKeepalive(
+        buildSettingsPayload(formRef.current),
+        ownerUrlRef.current.trim(),
+      );
+    };
+    const onBeforeUnload = () => {
+      flush();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      mountedRef.current = false;
+      clearTimers();
+      if (dirtyRef.current) {
+        // Flush pending edits when leaving the page (fire-and-forget keepalive).
+        void updateSettingsKeepalive(
+          buildSettingsPayload(formRef.current),
+          ownerUrlRef.current.trim(),
+        ).then(() => refreshSettings().catch(() => {}));
       }
     };
   }, []);
@@ -321,7 +357,7 @@ export function SettingsPage() {
     } catch (err) {
       if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : String(err);
-      if (message.includes("任务进行中")) {
+      if (err instanceof ApiError && err.status === 409) {
         setStatus({ kind: "busy" });
         scheduleRetry();
       } else {
@@ -356,7 +392,11 @@ export function SettingsPage() {
     setOwnerUrl(value);
     markEdited();
   };
-  const boolField = (key: EditableKey) => Boolean(form[key]);
+  const boolField = (key: EditableKey) => {
+    const value = form[key];
+    if (value === null || value === undefined) return BOOL_DEFAULTS[key] ?? false;
+    return Boolean(value);
+  };
 
   const saveCookie = async (platform: Platform) => {
     if (cookieBusy) return;
@@ -416,7 +456,7 @@ export function SettingsPage() {
           <h2 className="page-title">设置</h2>
           <div className="page-sub">所有修改自动保存；有任务进行中时会在任务结束后自动保存</div>
         </div>
-        <SaveStatusChip status={status} onRetry={() => void runSave()} />
+        {settings && <SaveStatusChip status={status} onRetry={() => void runSave()} />}
       </div>
       {meta?.settings_error && (
         <div className="parsed-row" role="alert">
@@ -621,6 +661,13 @@ export function SettingsPage() {
                 onChange={(v) => setField("name_length", v)}
                 hint="默认 128"
               />
+              <NumberField
+                label="描述截断长度"
+                value={numberOf(form.truncate, 50)}
+                min={25}
+                onChange={(v) => setField("truncate", v)}
+                hint="控制台/日志显示作品描述时的截断长度，默认 50"
+              />
             </div>
           </div>
 
@@ -631,13 +678,6 @@ export function SettingsPage() {
               onChange={(v) => setField("folder_mode", v)}
               label="每作品一个文件夹"
               description="开启后每个作品单独一个子目录，存放该作品的文件、封面与音乐"
-            />
-            <NumberField
-              label="描述截断长度"
-              value={numberOf(form.truncate, 50)}
-              min={25}
-              onChange={(v) => setField("truncate", v)}
-              hint="控制台日志里作品描述的截断长度，默认 50"
             />
           </div>
 
@@ -742,7 +782,7 @@ export function SettingsPage() {
               hint="仅命令行兼容用途，桌面版一般留空"
             />
           </div>
-          <div className="settings-card span-2">
+          <div className="settings-card">
             <h3>我的主页链接</h3>
             <div className="field">
               <label>我的主页链接</label>
@@ -786,7 +826,7 @@ export function SettingsPage() {
               hint="一般无需填写"
             />
           </div>
-          <div className="settings-card span-2">
+          <div className="settings-card">
             <h3>说明</h3>
             <p className="settings-note">
               TikTok 的画质、音乐、封面、命名、目录、代理等选项与抖音共用「下载与网络」中的设置。
