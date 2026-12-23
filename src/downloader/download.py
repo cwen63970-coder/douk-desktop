@@ -1,4 +1,4 @@
-from asyncio import Semaphore, gather
+from asyncio import CancelledError, Event as AsyncEvent, Semaphore, gather
 from datetime import datetime
 from pathlib import Path
 from shutil import move
@@ -97,11 +97,23 @@ class Downloader:
         self.ffmpeg: "FFMPEG" = params.ffmpeg
         self.cache: Path = params.cache
         self.truncate: int = params.truncate
+        self.event_hook = None  # Callable[[dict], None] | None
+        self.cancel_event: AsyncEvent | None = None
         self.general_progress_object: Callable[..., Progress | FakeProgress] = (
             self.init_general_progress(
                 server_mode,
             )
         )
+
+    def _emit_event(self, event: dict) -> None:
+        if self.event_hook is not None:
+            try:
+                self.event_hook(event)
+            except Exception:
+                pass
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancel_event is not None and self.cancel_event.is_set())
 
     def init_general_progress(
         self,
@@ -314,6 +326,8 @@ class Downloader:
         )
         tasks = []
         for item in data:
+            if self._is_cancelled():
+                raise CancelledError
             item["desc"] = beautify_string(
                 item["desc"],
                 self.desc_length,
@@ -371,17 +385,29 @@ class Downloader:
         semaphore: Semaphore = None,
         **kwargs,
     ):
-        with progress:
-            tasks = [
-                self.request_file(
-                    *task,
-                    count=count,
-                    **kwargs,
-                    progress=progress,
-                    semaphore=semaphore,
+        async def _tracked(task: tuple):
+            show, id_ = task[3], task[4]
+            ok = await self.request_file(
+                *task,
+                count=count,
+                **kwargs,
+                progress=progress,
+                semaphore=semaphore,
+            )
+            if not ok:
+                self._emit_event(
+                    {
+                        "type": "file",
+                        "status": "fail",
+                        "id": id_,
+                        "show": show,
+                        "reason": "download_failed",
+                    }
                 )
-                for task in tasks
-            ]
+            return ok
+
+        with progress:
+            tasks = [_tracked(task) for task in tasks]
             await gather(*tasks)
 
     def deal_folder_path(
@@ -425,6 +451,7 @@ class Downloader:
                     type=type_, name=name
                 )
             )
+            self._emit_event({"type": "file", "status": "fail", "id": id_, "show": f"【{type_}】{name}", "reason": "no_url"})
             return
         for index, img in enumerate(
             item["downloads"],
@@ -437,6 +464,7 @@ class Downloader:
                         type=type_, name=name
                     )
                 )
+                self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "recorded"})
                 break
             elif self.is_exists(p := actual_root.with_name(f"{name}_{index}.{suffix}")):
                 self.log.info(
@@ -446,6 +474,7 @@ class Downloader:
                 )
                 self.log.info(f"文件路径: {p.resolve()}", False)
                 skipped.add(id_)
+                self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "exists"})
                 continue
             tasks.append(
                 (
@@ -476,6 +505,7 @@ class Downloader:
                     type=type_, name=name
                 )
             )
+            self._emit_event({"type": "file", "status": "fail", "id": id_, "show": f"【{type_}】{name}", "reason": "no_url"})
             return
         if await self.is_skip(
             id_,
@@ -489,6 +519,7 @@ class Downloader:
                 )
             )
             self.log.info(f"文件路径: {p.resolve()}", False)
+            self._emit_event({"type": "file", "status": "skip", "id": id_, "show": f"【{type_}】{name}", "reason": "recorded_or_exists"})
             skipped.add(id_)
             return
         tasks.append(
@@ -612,6 +643,8 @@ class Downloader:
         semaphore: Semaphore = None,
     ) -> bool | None:
         async with semaphore or self.semaphore:
+            if self._is_cancelled():
+                raise CancelledError
             client = self.client_tiktok if tiktok else self.client
             headers = self.__adapter_headers(
                 headers,
@@ -667,6 +700,15 @@ class Downloader:
                             progress,
                         )
                     case 0:
+                        self._emit_event(
+                            {
+                                "type": "file",
+                                "status": "skip",
+                                "id": id_,
+                                "show": show,
+                                "reason": "size_limit",
+                            }
+                        )
                         return True
                     case -1:
                         return False
@@ -720,6 +762,9 @@ class Downloader:
             buffer = bytearray()
             async with open(cache, "ab") as f:
                 async for chunk in response.aiter_content(self.chunk):
+                    if self._is_cancelled():
+                        progress.remove_task(task_id)
+                        raise CancelledError
                     buffer.extend(chunk)
                     if len(buffer) >= self.WRITE_BUFFER_SIZE:
                         await f.write(bytes(buffer))
@@ -741,6 +786,16 @@ class Downloader:
         self.log.info(f"文件路径 {actual.resolve()}", False)
         await self.recorder.update_id(id_)
         self.add_count(show, id_, count)
+        self._emit_event(
+            {
+                "type": "file",
+                "status": "ok",
+                "id": id_,
+                "show": show,
+                "path": str(actual.resolve()),
+                "size": content,
+            }
+        )
         return True
 
     def __record_request_messages(
