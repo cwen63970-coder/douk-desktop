@@ -173,3 +173,7 @@ input, select, textarea { font: inherit; color: var(--text); }
 .table th { color: var(--muted); font-weight: 500; }
 .list-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
 .list-row:first-child { border-top: 0; }
+
+.options-panel { margin-top: 4px; }
+.job-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.btn.ghost { background: rgba(255, 255, 255, 0.65); }
