@@ -124,7 +124,17 @@ def test_websocket_protocol_and_event_stream(tmp_path):
         deadline = time.monotonic() + 2
         while service.bus._subscribers and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert service.bus._subscribers == set()
+        assert service.bus._subscribers == {}
+
+
+def test_non_ascii_token_is_compared_as_bytes(tmp_path):
+    token = "令牌-abc"
+    service = DesktopService(tmp_path / "Volume", token=token)
+    client = TestClient(create_app(service))
+    with client:
+        # Headers are ASCII-only, so a non-ASCII token arrives via the query string.
+        assert client.get("/api/archive/thumb/nope", params={"token": token}).status_code == 404
+        assert client.get("/api/archive/thumb/nope", params={"token": "令牌-xyz"}).status_code == 401
 
 
 def test_auth_and_route_errors(tmp_path):

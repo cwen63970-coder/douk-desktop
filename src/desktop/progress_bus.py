@@ -9,24 +9,51 @@ __all__ = ["EventBus", "UiLogger"]
 
 
 class EventBus:
-    """In-process pub/sub used to push job events to WebSocket clients."""
+    """In-process pub/sub used to push job events to WebSocket clients.
+
+    ``publish`` may be called from any thread: events come from the job loop,
+    from worker threads (``asyncio.to_thread`` during engine reload) and from
+    sync UI loggers. Each subscriber queue is bound to the loop that created it
+    so cross-thread publishes hop back via ``call_soon_threadsafe``.
+    """
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue] = set()
+        self._subscribers: dict[asyncio.Queue, asyncio.AbstractEventLoop | None] = {}
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=500)
-        self._subscribers.add(queue)
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            # Subscribed outside any loop (sync tests): no loop to hop back to,
+            # so publish() delivers directly.
+            loop = None
+        self._subscribers[queue] = loop
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue) -> None:
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)
+
+    @staticmethod
+    def _put(queue: asyncio.Queue, event: dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
 
     def publish(self, event: dict[str, Any]) -> None:
-        for queue in list(self._subscribers):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for queue, loop in list(self._subscribers.items()):
+            if loop is None or loop is running:
+                self._put(queue, event)
+                continue
             try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
+                loop.call_soon_threadsafe(self._put, queue, event)
+            except RuntimeError:
+                # The subscriber's loop is closed; the event has nowhere to go.
                 pass
 
 

@@ -48,7 +48,9 @@ class JobManager:
         return self._current_job_id
 
     def is_busy(self) -> bool:
-        return self._current_job_id is not None
+        # Queued jobs count as busy too: the worker may pick one up at any
+        # moment, so settings/cookie edits must wait (server answers 409).
+        return self._current_job_id is not None or not self.queue.empty()
 
     async def start(self) -> None:
         self.store.mark_interrupted()

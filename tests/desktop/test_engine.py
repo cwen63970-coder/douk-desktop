@@ -605,6 +605,82 @@ def test_reload_swaps_even_if_closing_previous_client_fails(monkeypatch):
     assert engine._params_ready is False
 
 
+def test_execute_waits_for_in_flight_reload_and_runs_on_new_tk(monkeypatch):
+    import threading
+
+    created = _install_reload_fakes(monkeypatch)
+    old_tk = _FakeTK()
+    engine = _engine(old_tk)
+    engine._params_ready = True
+
+    entered = threading.Event()
+    release = threading.Event()
+    build = engine._build_parameter
+
+    def slow_build():
+        entered.set()
+        assert release.wait(5)
+        return build()
+
+    monkeypatch.setattr(engine, "_build_parameter", slow_build)
+    job = {"kind": "account", "platform": "douyin", "sec_uid": "s", "options": {}}
+
+    async def scenario():
+        reload_task = asyncio.create_task(engine.reload())
+        assert await asyncio.to_thread(entered.wait, 5)
+        execute_task = asyncio.create_task(engine.execute(job, _Hooks()))
+        await asyncio.sleep(0.05)
+        # execute must not start on the old tk while the reload is still building.
+        assert old_tk.calls == []
+        release.set()
+        await asyncio.wait_for(reload_task, 5)
+        await asyncio.wait_for(execute_task, 5)
+        assert old_tk.calls == []
+        new_tk = created["tks"][0]
+        assert engine.tk is new_tk
+        assert [call[0] for call in new_tk.calls] == ["deal_account_detail"]
+
+    asyncio.run(scenario())
+
+
+def test_reload_waits_for_running_execute_before_swapping(monkeypatch):
+    created = _install_reload_fakes(monkeypatch)
+    old_tk = _FakeTK()
+    old_param = _FakeParam()
+    engine = _engine(old_tk)
+    engine.parameter = old_param
+    engine._params_ready = True
+
+    async def scenario():
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def slow_account(*args, **kwargs):
+            old_tk.calls.append(("deal_account_detail", args, kwargs))
+            started.set()
+            await gate.wait()
+
+        old_tk.deal_account_detail = slow_account
+        execute_task = asyncio.create_task(
+            engine.execute({"kind": "account", "platform": "douyin", "sec_uid": "s", "options": {}}, _Hooks())
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        reload_task = asyncio.create_task(engine.reload())
+        await asyncio.sleep(0.05)
+        # reload must not build or swap while the job is still running.
+        assert created["parameters"] == []
+        assert engine.tk is old_tk
+        assert old_param.close_calls == 0
+        gate.set()
+        await asyncio.wait_for(execute_task, 5)
+        await asyncio.wait_for(reload_task, 5)
+        assert old_param.close_calls == 1
+        assert engine.tk is created["tks"][0]
+        assert engine.parameter is created["parameters"][0]
+
+    asyncio.run(scenario())
+
+
 def test_stop_clears_tk_and_params_ready(monkeypatch):
     monkeypatch.setattr(UiLogger, "bus", None)
     tk = _FakeTK()

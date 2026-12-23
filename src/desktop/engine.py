@@ -134,19 +134,31 @@ class Engine:
             raise
         return parameter, tk
 
+    def _get_lock(self) -> asyncio.Lock:
+        # Lazily created: stub tests build Engine via __new__ without __init__.
+        lock = getattr(self, "_reload_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._reload_lock = lock
+        return lock
+
     async def reload(self) -> None:
-        # Build off the event loop first: if anything raises, the previous
-        # parameter / tk (and its open HTTP client) stay intact and usable.
-        parameter, tk = await asyncio.to_thread(self._build_parameter)
-        previous = self.parameter
-        if previous is not None:
-            try:
-                await previous.close_client()
-            except Exception:
-                pass
-        self.parameter = parameter
-        self.tk = tk
-        self._params_ready = False
+        # Serialized with execute(): a running job must never keep using the old
+        # tk while reload closes its client, and a reload requested mid-job waits
+        # until the job releases the lock before swapping state.
+        async with self._get_lock():
+            # Build off the event loop first: if anything raises, the previous
+            # parameter / tk (and its open HTTP client) stay intact and usable.
+            parameter, tk = await asyncio.to_thread(self._build_parameter)
+            previous = self.parameter
+            if previous is not None:
+                try:
+                    await previous.close_client()
+                except Exception:
+                    pass
+            self.parameter = parameter
+            self.tk = tk
+            self._params_ready = False
 
     async def ensure_params(self) -> None:
         if self._params_ready or self.parameter is None:
@@ -167,62 +179,65 @@ class Engine:
         self._params_ready = True
 
     async def execute(self, job: dict, hooks) -> list[dict]:
-        await self.ensure_params()
-        tk = self.tk
-        if tk is None:
-            raise RuntimeError("engine not started")
-        options = job.get("options") or {}
-        saved = {
-            "original_quality": tk.extractor.original_quality,
-            "music": tk.downloader.music,
-            "dynamic_cover": tk.downloader.dynamic_cover,
-            "static_cover": tk.downloader.static_cover,
-        }
-        try:
-            if options.get("quality") in ("original", "highest"):
-                tk.extractor.original_quality = options["quality"] == "original"
-            for key in ("music", "dynamic_cover", "static_cover"):
-                if isinstance(options.get(key), bool):
-                    setattr(tk.downloader, key, options[key])
-            tk.current_items = []
-            tk.items_callback = hooks.on_items
-            tk.downloader.event_hook = hooks.on_file_event
-            tk.downloader.cancel_event = hooks.cancel_event
-            kind = job["kind"]
-            tiktok = job["platform"] == "tiktok"
-            if kind == "detail":
-                await tk.run_single_detail(list(job.get("ids") or []), tiktok)
-            elif kind == "account":
-                await tk.deal_account_detail(
-                    0,
-                    job["sec_uid"],
-                    tab=options.get("tab", "post"),
-                    tiktok=tiktok,
-                )
-            elif kind == "mix":
-                await tk.deal_mix_detail(
-                    job.get("is_mix", True),
-                    job["mix_ref"],
-                    tiktok=tiktok,
-                    mix_title=job.get("mix_title") or "",
-                )
-            elif kind == "collects":
-                await tk._deal_collects_data(job.get("collect_name") or "", job["collect_id"])
-            elif kind == "collection":
-                await tk._deal_collection_data(job["sec_uid"])
-            elif kind == "collect_music":
-                await tk.run_collect_music()
-            else:
-                raise ValueError(f"unsupported job kind: {kind}")
-        finally:
-            tk.items_callback = None
-            tk.downloader.event_hook = None
-            tk.downloader.cancel_event = None
-            tk.extractor.original_quality = saved["original_quality"]
-            tk.downloader.music = saved["music"]
-            tk.downloader.dynamic_cover = saved["dynamic_cover"]
-            tk.downloader.static_cover = saved["static_cover"]
-        return list(tk.current_items)
+        # Held for the whole job so a concurrent reload cannot swap tk / close
+        # the client underneath a running download.
+        async with self._get_lock():
+            await self.ensure_params()
+            tk = self.tk
+            if tk is None:
+                raise RuntimeError("engine not started")
+            options = job.get("options") or {}
+            saved = {
+                "original_quality": tk.extractor.original_quality,
+                "music": tk.downloader.music,
+                "dynamic_cover": tk.downloader.dynamic_cover,
+                "static_cover": tk.downloader.static_cover,
+            }
+            try:
+                if options.get("quality") in ("original", "highest"):
+                    tk.extractor.original_quality = options["quality"] == "original"
+                for key in ("music", "dynamic_cover", "static_cover"):
+                    if isinstance(options.get(key), bool):
+                        setattr(tk.downloader, key, options[key])
+                tk.current_items = []
+                tk.items_callback = hooks.on_items
+                tk.downloader.event_hook = hooks.on_file_event
+                tk.downloader.cancel_event = hooks.cancel_event
+                kind = job["kind"]
+                tiktok = job["platform"] == "tiktok"
+                if kind == "detail":
+                    await tk.run_single_detail(list(job.get("ids") or []), tiktok)
+                elif kind == "account":
+                    await tk.deal_account_detail(
+                        0,
+                        job["sec_uid"],
+                        tab=options.get("tab", "post"),
+                        tiktok=tiktok,
+                    )
+                elif kind == "mix":
+                    await tk.deal_mix_detail(
+                        job.get("is_mix", True),
+                        job["mix_ref"],
+                        tiktok=tiktok,
+                        mix_title=job.get("mix_title") or "",
+                    )
+                elif kind == "collects":
+                    await tk._deal_collects_data(job.get("collect_name") or "", job["collect_id"])
+                elif kind == "collection":
+                    await tk._deal_collection_data(job["sec_uid"])
+                elif kind == "collect_music":
+                    await tk.run_collect_music()
+                else:
+                    raise ValueError(f"unsupported job kind: {kind}")
+            finally:
+                tk.items_callback = None
+                tk.downloader.event_hook = None
+                tk.downloader.cancel_event = None
+                tk.extractor.original_quality = saved["original_quality"]
+                tk.downloader.music = saved["music"]
+                tk.downloader.dynamic_cover = saved["dynamic_cover"]
+                tk.downloader.static_cover = saved["static_cover"]
+            return list(tk.current_items)
 
     async def get_collects_list(self) -> list[dict]:
         if self.tk is None or self.parameter is None:

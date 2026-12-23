@@ -654,3 +654,20 @@ def test_all_items_failed_sets_generic_error(tmp_path):
             store.close()
 
     asyncio.run(scenario())
+
+
+def test_is_busy_true_while_job_is_queued(tmp_path):
+    async def scenario():
+        store, bus, bridge = _setup(tmp_path)
+        engine = FakeEngine(lambda job, n: {"items": []})
+        jobs = JobManager(store, bridge, bus, engine, FakeLinkService({"platform": "douyin", "kind": "detail", "ids": ["1"]}))
+        try:
+            assert jobs.is_busy() is False
+            # Worker not started yet: the job sits in the queue, not running.
+            await jobs.submit_link("link")
+            assert jobs.current_job_id is None
+            assert jobs.is_busy() is True
+        finally:
+            store.close()
+
+    asyncio.run(scenario())

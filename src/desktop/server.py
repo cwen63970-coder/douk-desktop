@@ -65,11 +65,12 @@ def create_app(service) -> FastAPI:
     )
 
     def _token_ok(provided: str | None) -> bool:
-        # Fail closed when no token is configured; constant-time comparison.
-        return (
-            bool(service.token)
-            and isinstance(provided, str)
-            and secrets.compare_digest(provided, service.token)
+        # Fail closed when no token is configured; compare UTF-8 bytes because
+        # compare_digest rejects non-ASCII str with TypeError (would be a 500).
+        if not service.token or not isinstance(provided, str):
+            return False
+        return secrets.compare_digest(
+            provided.encode("utf-8"), service.token.encode("utf-8")
         )
 
     def require_token(x_desktop_token: str = Header(default="")) -> None:
