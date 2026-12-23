@@ -3,6 +3,9 @@ productName: DouK Desktop
 copyright: "GNU GPL-3.0-only; based on JoeanAmier/TikTokDownloader"
 directories:
   output: ../../build/electron-dist
+# Never auto-publish or generate update metadata (avoids GitHub provider
+# auto-detection when GITHUB_TOKEN is present and no repository is configured).
+publish: null
 files:
   - electron/**/*
   - renderer/dist/**/*
@@ -12,7 +15,18 @@ extraResources:
     to: sidecar
 win:
   target:
-    - target: portable
+    - target: nsis
       arch:
         - x64
-  artifactName: DouK-Desktop-${version}-portable.${ext}
+    - target: zip
+      arch:
+        - x64
+  artifactName: DouK-Desktop-${version}-win-${arch}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: DouK Desktop
+  artifactName: DouK-Desktop-Setup-${version}.${ext}
