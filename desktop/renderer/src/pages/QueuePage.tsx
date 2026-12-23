@@ -5,6 +5,29 @@ import { useAppStore } from "../store";
 import type { ParsedLink } from "../types";
 
 type LineResult = { text: string; parsed?: ParsedLink; error?: string };
+type Progress = { done: number; total: number; phase: "parse" | "enqueue" };
+
+const CONCURRENCY = 4;
+
+async function runPool<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const run = async () => {
+    while (true) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => run());
+  await Promise.all(workers);
+  return results;
+}
 
 export function QueuePage() {
   const jobs = useAppStore((s) => s.jobs);
@@ -14,6 +37,7 @@ export function QueuePage() {
   const [raw, setRaw] = useState("");
   const [results, setResults] = useState<LineResult[]>([]);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<Progress | null>(null);
   const rawRef = useRef("");
 
   const lines = () => raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -30,51 +54,86 @@ export function QueuePage() {
     if (busy) return;
     const items = lines();
     if (!items.length) return;
-    const snapshot = raw;
+    const snapshot = rawRef.current;
     setBusy(true);
+    setProgress({ done: 0, total: items.length, phase: "parse" });
     try {
-      const out: LineResult[] = [];
-      for (const text of items) {
+      let done = 0;
+      const out = await runPool(items, CONCURRENCY, async (text): Promise<LineResult> => {
+        let result: LineResult;
         try {
-          out.push({ text, parsed: await api.parseLink(text) });
+          result = { text, parsed: await api.parseLink(text) };
         } catch (err) {
-          out.push({ text, error: err instanceof Error ? err.message : String(err) });
+          result = { text, error: err instanceof Error ? err.message : String(err) };
         }
-      }
+        done += 1;
+        setProgress({ done, total: items.length, phase: "parse" });
+        return result;
+      });
       // If the textarea was edited while parsing, discard the stale results.
       if (rawRef.current === snapshot) setResults(out);
     } finally {
       setBusy(false);
+      setProgress(null);
     }
   };
 
   const enqueueAll = async () => {
     if (busy) return;
-    const valid = results.filter((item) => !item.error);
-    if (!valid.length) return;
+    const baseResults = results;
+    const validEntries = baseResults
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => !item.error);
+    if (!validEntries.length) return;
+    const snapshot = rawRef.current;
     setBusy(true);
+    setProgress({ done: 0, total: validEntries.length, phase: "enqueue" });
     try {
+      let done = 0;
       let ok = 0;
       let failed = 0;
-      for (const item of valid) {
+      let lastError = "";
+      const succeeded = new Set<number>();
+      const failedByIndex = new Map<number, string>();
+      await runPool(validEntries, CONCURRENCY, async ({ item, index }) => {
         try {
           await api.createJob(item.text);
           ok += 1;
+          succeeded.add(index);
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
           failed += 1;
-          setToast(err instanceof Error ? err.message : String(err));
+          lastError = message;
+          failedByIndex.set(index, message);
         }
+        done += 1;
+        setProgress({ done, total: validEntries.length, phase: "enqueue" });
+      });
+      if (ok === 0) {
+        setToast(`加入失败：${failed} 条（${lastError}）`);
+        return;
       }
-      if (ok > 0) {
-        setToast(failed > 0 ? `已加入 ${ok} 条链接到队列，${failed} 条失败` : `已加入 ${ok} 条链接到队列`);
+      setToast(`已加入 ${ok} 条${failed ? `，${failed} 条失败` : ""}`);
+      if (rawRef.current === snapshot) {
         setResults([]);
         rawRef.current = "";
         setRaw("");
-        // Refresh failures must not hide the success toast or leave busy stuck.
-        await Promise.allSettled([refreshJobs(), refreshStats()]);
+      } else {
+        // User edited the textarea while jobs were being created: keep their
+        // text and only drop the entries that were enqueued successfully.
+        const remaining: LineResult[] = [];
+        baseResults.forEach((item, index) => {
+          if (succeeded.has(index)) return;
+          const failure = failedByIndex.get(index);
+          remaining.push(failure !== undefined ? { text: item.text, error: failure } : item);
+        });
+        setResults(remaining);
       }
+      // Refresh failures must not hide the success toast or leave busy stuck.
+      await Promise.allSettled([refreshJobs(), refreshStats()]);
     } finally {
       setBusy(false);
+      setProgress(null);
     }
   };
 
@@ -91,6 +150,7 @@ export function QueuePage() {
       <div className="card">
         <textarea
           className="textarea"
+          aria-label="每行一条链接或分享文案"
           placeholder="每行粘贴一条链接或分享文案…"
           value={raw}
           onChange={(event) => onRawChange(event.target.value)}
@@ -104,9 +164,15 @@ export function QueuePage() {
           >
             加入队列
           </button>
-          <span className="tiny muted">
-            共 {lines().length} 行，解析成功 {results.filter((item) => item.parsed).length} 条
-          </span>
+          {progress ? (
+            <span className="tiny muted" role="status">
+              {progress.phase === "parse" ? "解析中" : "提交中"} {progress.done}/{progress.total}…
+            </span>
+          ) : (
+            <span className="tiny muted">
+              共 {lines().length} 行，解析成功 {results.filter((item) => item.parsed).length} 条
+            </span>
+          )}
         </div>
         {results.length > 0 && (
           <div className="parsed-list" style={{ marginTop: 10 }}>
