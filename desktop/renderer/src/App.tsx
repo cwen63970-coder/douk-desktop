@@ -7,6 +7,7 @@ import { FavoritesPage } from "./pages/FavoritesPage";
 import { TaskCenterPage } from "./pages/TaskCenterPage";
 import { ArchivePage } from "./pages/ArchivePage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { applyTheme, getTheme } from "./lib/uiPrefs";
 import { useAppStore, type PageKey } from "./store";
 
 const RAIL_PAGES: PageKey[] = ["home", "queue", "tasks"];
@@ -26,6 +27,13 @@ export function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => applyTheme(getTheme());
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     const onKey = async (event: KeyboardEvent) => {

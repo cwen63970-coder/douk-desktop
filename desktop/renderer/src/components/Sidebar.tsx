@@ -14,8 +14,11 @@ export function Sidebar() {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
   const meta = useAppStore((s) => s.settings?._meta);
+  const profiles = useAppStore((s) => s.profiles);
   const douyinText = meta?.has_douyin_login ? "已登录" : meta?.has_douyin_cookie ? "Cookie 待检查" : "未登录";
   const tiktokText = meta?.has_tiktok_login ? "已登录" : meta?.has_tiktok_cookie ? "Cookie 待检查" : "未登录";
+  const douyinName = profiles.douyin?.nickname || "抖音账号";
+  const tiktokName = profiles.tiktok?.nickname || "TikTok 账号";
   return (
     <aside className="sidebar">
       <div className="brand">
@@ -25,12 +28,22 @@ export function Sidebar() {
       </div>
       <div className="account-card" onClick={() => setPage("settings")}>
         <div className="account-row">
-          <span className="account-dot" data-on={meta?.has_douyin_login ? "1" : "0"} />
-          抖音账号 <span className="account-status">{douyinText}</span>
+          {profiles.douyin?.avatar ? (
+            <img className="account-avatar" src={profiles.douyin.avatar} alt="" />
+          ) : (
+            <span className="account-dot" data-on={meta?.has_douyin_login ? "1" : "0"} />
+          )}
+          <span className="account-name">{douyinName}</span>
+          <span className="account-status">{douyinText}</span>
         </div>
         <div className="account-row">
-          <span className="account-dot" data-on={meta?.has_tiktok_login ? "1" : "0"} />
-          TikTok 账号 <span className="account-status">{tiktokText}</span>
+          {profiles.tiktok?.avatar ? (
+            <img className="account-avatar" src={profiles.tiktok.avatar} alt="" />
+          ) : (
+            <span className="account-dot" data-on={meta?.has_tiktok_login ? "1" : "0"} />
+          )}
+          <span className="account-name">{tiktokName}</span>
+          <span className="account-status">{tiktokText}</span>
         </div>
         <div className="account-manage">管理 →</div>
       </div>

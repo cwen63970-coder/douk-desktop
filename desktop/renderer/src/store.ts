@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, getRuntimeConfig } from "./api";
-import type { AppSettings, Job, RuntimeConfig, Stats, Work } from "./types";
+import { getProfiles, notifyJob, saveProfile, type ProfileMap } from "./lib/uiPrefs";
+import type { AccountProfile, AppSettings, Job, RuntimeConfig, Stats, Work } from "./types";
 
 export type PageKey = "home" | "queue" | "favorites" | "tasks" | "archive" | "settings";
 
@@ -14,9 +15,11 @@ type AppState = {
   settings: AppSettings | null;
   toast: string | null;
   pendingLink: string | null;
+  profiles: ProfileMap;
   setPage: (page: PageKey) => void;
   setToast: (text: string | null) => void;
   setPendingLink: (text: string | null) => void;
+  setProfile: (platform: "douyin" | "tiktok", profile: AccountProfile | null) => void;
   bootstrap: () => Promise<void>;
   refreshJobs: () => Promise<void>;
   refreshStats: () => Promise<void>;
@@ -122,6 +125,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   settings: null,
   toast: null,
   pendingLink: null,
+  profiles: getProfiles(),
   setPage: (page) => set({ page }),
   setToast: (toast) => {
     if (toastTimer) {
@@ -137,6 +141,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   setPendingLink: (pendingLink) => set({ pendingLink }),
+  setProfile: (platform, profile) => {
+    saveProfile(platform, profile);
+    set({ profiles: getProfiles() });
+  },
   bootstrap: async () => {
     if (get().booted || bootstrapping) return;
     bootstrapping = true;
@@ -186,8 +194,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyEvent: (event) => {
     if (!event || typeof event !== "object") return;
     if (event.type === "job.updated" && event.job) {
-      set((state) => ({ jobs: upsertJob(state.jobs, event.job as Job) }));
-      if (["completed", "partial", "failed", "cancelled"].includes(event.job.status)) {
+      const job = event.job as Job;
+      const terminal = ["completed", "partial", "failed", "cancelled"].includes(job.status);
+      const previous = get().jobs.find((item) => item.id === job.id);
+      set((state) => ({ jobs: upsertJob(state.jobs, job) }));
+      if (terminal) {
+        if (!previous || !["completed", "partial", "failed", "cancelled"].includes(previous.status)) {
+          notifyJob(job);
+        }
         void get().refreshStats().catch(() => {});
         void get().refreshWorks().catch(() => {});
       }

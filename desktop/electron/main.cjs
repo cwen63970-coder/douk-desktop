@@ -19,6 +19,25 @@ let sidecarStderr = "";
 let runtime = null;
 
 const STDERR_LIMIT = 4096;
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const LOGIN_CONFIG = {
+  douyin: {
+    label: "抖音",
+    url: "https://www.douyin.com/",
+    domain: "douyin.com",
+    cookieNames: ["sessionid_ss", "sessionid"],
+    selfUrl: "https://www.douyin.com/user/self",
+  },
+  tiktok: {
+    label: "TikTok",
+    url: "https://www.tiktok.com/login",
+    domain: "tiktok.com",
+    cookieNames: ["sessionid_ss", "sessionid", "sid_tt"],
+    selfUrl: null,
+  },
+};
 
 function appendStderr(chunk) {
   sidecarStderr += chunk.toString();
@@ -93,8 +112,197 @@ async function startSidecar() {
   if (!ready) {
     throw new Error(`DouK sidecar failed to start (timed out waiting for /health)${stderrHint()}`);
   }
-  runtime = { port, token, volume };
+  runtime = { port, token, volume, startedAt: new Date().toISOString() };
   return runtime;
+}
+
+async function stopSidecar() {
+  const proc = sidecarProcess;
+  runtime = null;
+  if (!proc) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    proc.once("exit", finish);
+    try {
+      proc.kill();
+    } catch (err) {
+      finish();
+    }
+    setTimeout(() => {
+      if (!settled) {
+        try {
+          proc.kill();
+        } catch (err) {
+          // ignore
+        }
+        finish();
+      }
+    }, 4000);
+  });
+  sidecarProcess = null;
+}
+
+async function openLoginWindow(platform, parent) {
+  const conf = LOGIN_CONFIG[platform];
+  if (!conf) return { ok: false, error: "不支持的平台" };
+  const partition = `douk-login-${platform}-${Date.now()}`;
+  const win = new BrowserWindow({
+    width: 520,
+    height: 780,
+    parent: parent || undefined,
+    title: `登录${conf.label}`,
+    autoHideMenuBar: true,
+    backgroundColor: "#ffffff",
+    webPreferences: {
+      partition,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  win.webContents.setUserAgent(BROWSER_UA);
+  win.webContents.setWindowOpenHandler(({ url }) =>
+    /^https:\/\//i.test(url) ? { action: "allow" } : { action: "deny" },
+  );
+  const ses = win.webContents.session;
+  return await new Promise((resolve) => {
+    let finished = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (!win.isDestroyed()) win.close();
+      resolve(result);
+    };
+    win.on("closed", () => finish({ ok: false, cancelled: true }));
+    timeoutTimer = setTimeout(
+      () => finish({ ok: false, cancelled: true, error: "登录超时，请重试" }),
+      5 * 60 * 1000,
+    );
+    pollTimer = setInterval(async () => {
+      if (finished || win.isDestroyed()) return;
+      try {
+        const cookies = await ses.cookies.get({ domain: conf.domain });
+        const logged = cookies.some((c) => conf.cookieNames.includes(c.name) && c.value);
+        if (!logged) return;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        let profile = {};
+        if (conf.selfUrl && !win.isDestroyed()) {
+          try {
+            await win.loadURL(conf.selfUrl);
+            await new Promise((r) => setTimeout(r, 2500));
+            if (!win.isDestroyed()) {
+              profile = await win.webContents.executeJavaScript(`(() => {
+                try {
+                  const href = location.href || "";
+                  const m = href.match(/\\/user\\/([^/?#]+)/);
+                  let sec_uid = m ? decodeURIComponent(m[1]) : "";
+                  if (!/^MS4w[A-Za-z0-9_-]{20,}$/.test(sec_uid)) sec_uid = "";
+                  const pick = (sel) => { const el = document.querySelector(sel); return el ? (el.textContent || "").trim() : ""; };
+                  const title = document.title || "";
+                  let nickname = pick('[data-e2e="user-name"]') || pick("h1") || "";
+                  if (!nickname && title.includes("的抖音主页")) nickname = title.split("的抖音主页")[0].trim();
+                  if (!nickname && title.includes("的主页")) nickname = title.split("的主页")[0].trim();
+                  const img = document.querySelector('[data-e2e="user-avatar"] img') || document.querySelector('img[src*="aweme-avatar"]') || document.querySelector('img[src*="douyinpic"]');
+                  const avatar = img && img.src ? img.src : "";
+                  return { sec_uid, nickname, avatar };
+                } catch (err) { return {}; }
+              })()`);
+            }
+          } catch (err) {
+            profile = {};
+          }
+        }
+        const all = await ses.cookies.get({ domain: conf.domain });
+        const map = {};
+        for (const c of all) {
+          if (c.name && c.value && !(c.name in map)) map[c.name] = c.value;
+        }
+        finish({ ok: true, cookies: map, ...profile });
+      } catch (err) {
+        // keep polling until logged in / closed / timeout
+      }
+    }, 1000);
+    win.loadURL(conf.url).catch(() => {});
+  });
+}
+
+async function checkReachability(url) {
+  const started = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      signal: AbortSignal.timeout(6000),
+      headers: { "User-Agent": BROWSER_UA },
+    });
+    return { ok: res.status < 500, ms: Date.now() - started, detail: `HTTP ${res.status}` };
+  } catch (err) {
+    const timeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
+    return { ok: false, ms: Date.now() - started, detail: timeout ? "超时" : "无法连接" };
+  }
+}
+
+async function runDiagnostics(options = {}) {
+  const items = [];
+  {
+    const started = Date.now();
+    let ok = false;
+    let detail = "无法连接";
+    try {
+      const res = await fetch(`http://127.0.0.1:${runtime.port}/health`, {
+        headers: { "X-Desktop-Token": runtime.token },
+        signal: AbortSignal.timeout(3000),
+      });
+      ok = res.ok;
+      detail = ok ? "正常" : `HTTP ${res.status}`;
+    } catch (err) {
+      detail = "无法连接";
+    }
+    items.push({ key: "sidecar", label: "后台服务可达", ok, ms: Date.now() - started, detail });
+  }
+  {
+    const proxy = String(options.proxy || "").trim();
+    const proxyTikTok = String(options.proxy_tiktok || "").trim();
+    const configured = [proxy, proxyTikTok].filter(Boolean);
+    items.push({
+      key: "proxy",
+      label: "代理配置",
+      ok: true,
+      ms: 0,
+      detail: configured.length ? `已配置：${configured.join(" / ")}` : "未配置，跟随系统代理",
+    });
+  }
+  const douyin = await checkReachability("https://www.douyin.com/");
+  items.push({ key: "douyin", label: "抖音可达", ...douyin });
+  const tiktok = await checkReachability("https://www.tiktok.com/");
+  items.push({ key: "tiktok", label: "TikTok 可达", ...tiktok });
+  return { checkedAt: new Date().toISOString(), items };
+}
+
+function runtimeInfo() {
+  return {
+    port: runtime ? runtime.port : null,
+    volume: runtime ? runtime.volume : null,
+    pid: sidecarProcess ? sidecarProcess.pid : null,
+    startedAt: runtime ? runtime.startedAt : null,
+    tokenConfigured: Boolean(runtime && runtime.token),
+    packaged: app.isPackaged,
+    version: app.getVersion(),
+  };
 }
 
 async function allowedRoots() {
@@ -234,6 +442,29 @@ if (!gotLock) {
         return true;
       });
       ipcMain.handle("douk:readClipboard", () => clipboard.readText());
+      ipcMain.handle("douk:login", (event, platform) =>
+        openLoginWindow(String(platform || ""), BrowserWindow.fromWebContents(event.sender)),
+      );
+      ipcMain.handle("douk:chooseDirectory", async (event) => {
+        const parent = BrowserWindow.fromWebContents(event.sender);
+        const res = await dialog.showOpenDialog(parent, {
+          title: "选择保存目录",
+          properties: ["openDirectory", "createDirectory"],
+        });
+        if (res.canceled || !res.filePaths.length) return { canceled: true, path: "" };
+        return { canceled: false, path: res.filePaths[0] };
+      });
+      ipcMain.handle("douk:diagnostics", (_event, options) => runDiagnostics(options || {}));
+      ipcMain.handle("douk:runtimeInfo", () => runtimeInfo());
+      ipcMain.handle("douk:restartSidecar", async () => {
+        try {
+          await stopSidecar();
+          await startSidecar();
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err && err.message ? err.message : String(err) };
+        }
+      });
       createWindow();
       app.on("activate", () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow();

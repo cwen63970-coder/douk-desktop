@@ -111,6 +111,45 @@ export interface RuntimeConfig {
   volume: string;
 }
 
+export interface LoginResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  cookies?: Record<string, string>;
+  sec_uid?: string;
+  nickname?: string;
+  avatar?: string;
+}
+
+export interface DiagnosticItem {
+  key: string;
+  label: string;
+  ok: boolean;
+  ms: number;
+  detail: string;
+}
+
+export interface DiagnosticsResult {
+  checkedAt: string;
+  items: DiagnosticItem[];
+}
+
+export interface RuntimeInfo {
+  port: number | null;
+  volume: string | null;
+  pid: number | null;
+  startedAt: string | null;
+  tokenConfigured: boolean;
+  packaged: boolean;
+  version: string;
+}
+
+export interface AccountProfile {
+  nickname?: string;
+  avatar?: string;
+  sec_uid?: string;
+}
+
 declare global {
   interface Window {
     douk: {
@@ -119,6 +158,11 @@ declare global {
       showItemInFolder: (p: string) => Promise<boolean | void>;
       copyText: (text: string) => Promise<boolean>;
       readClipboard: () => Promise<string>;
+      login: (platform: "douyin" | "tiktok") => Promise<LoginResult>;
+      chooseDirectory: () => Promise<{ canceled: boolean; path: string }>;
+      diagnostics: (options: { proxy?: string; proxy_tiktok?: string }) => Promise<DiagnosticsResult>;
+      runtimeInfo: () => Promise<RuntimeInfo>;
+      restartSidecar: () => Promise<{ ok: boolean; error?: string }>;
     };
   }
 }
