@@ -5,4 +5,7 @@ __pycache__/
 /.idea/
 /.run/
 /Volume/
+desktop/node_modules/
+desktop/renderer/node_modules/
+desktop/renderer/dist/
 !/.github/
