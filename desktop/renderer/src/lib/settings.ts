@@ -79,12 +79,15 @@ const DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S";
 const SAMPLE_CREATE_TIME = { year: 2026, month: 7, day: 10, hour: 1, minute: 52, second: 1 };
 const SAMPLE_TYPE = "图集";
 const SAMPLE_NICKNAME = "Tsuki";
-const SAMPLE_DESC = "婚纱都被你弄脏了";
+const SAMPLE_DESC = "婚纱都被你弄脏了 #日系 #温柔穿搭";
 const SAMPLE_ID = "7660587505700185576";
 const SAMPLE_UID = "98280364053163";
 const SAMPLE_MARK = "";
 
-const ILLEGAL_SPLIT_RE = /[/\\|<>"?:*\x00-\x1F\x7F]/;
+// Exact keys of the engine's Cleaner.rule after set_rule(TEXT_REPLACEMENT, True):
+// Windows illegal chars, NUL + \t\n\r\v\f (whitespace[1:]), and NBSP from
+// TEXT_REPLACEMENT ({"\u00a0": " "}). Plain space is NOT in the rule.
+const ILLEGAL_SPLIT_RE = /[\x00\t\n\x0b\x0c\r"*\/:<>?\\|\u00a0]/;
 
 function pad2(value: number): string {
   return String(value).padStart(2, "0");
@@ -163,12 +166,14 @@ function beautifyString(text: string, length: number): string {
   return `${start}...${end}`;
 }
 
-// Approximation of upstream tools.cleaner.Cleaner.filter_name.
+// Approximation of upstream tools.cleaner.Cleaner.filter_name (including the
+// engine's TEXT_REPLACEMENT mapping NBSP -> space).
 function filterName(text: string): string {
   return text
     .replace(/:/g, ".")
     .replace(/[\x00-\x1F\x7F]/g, "")
     .replace(/[/\\|<>"?*]/g, "")
+    .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^\.+|\.+$/g, "");
@@ -187,11 +192,13 @@ function parseSplit(raw: unknown): string {
   return ILLEGAL_SPLIT_RE.test(separator) ? "-" : separator;
 }
 
-function parseWidth(raw: unknown, fallback: number): number {
+// Mirrors upstream Parameter.__check_number_value: non-integers and values
+// below the minimum fall back to the default.
+function parseWidth(raw: unknown, minimum: number, fallback: number): number {
   if (raw === null || raw === undefined || raw === "") return fallback;
   const num = Number(raw);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(0, Math.trunc(num));
+  if (!Number.isInteger(num) || num < minimum) return fallback;
+  return num;
 }
 
 export interface NamePreview {
@@ -202,8 +209,8 @@ export interface NamePreview {
 }
 
 export function buildNamePreview(form: Record<string, unknown>, volume: string): NamePreview {
-  const descLength = parseWidth(form.desc_length, 64);
-  const nameLength = parseWidth(form.name_length, 128);
+  const descLength = parseWidth(form.desc_length, 16, 64);
+  const nameLength = parseWidth(form.name_length, 32, 128);
 
   const rawDateFormat = typeof form.date_format === "string" ? form.date_format : "";
   const dateFormat = rawDateFormat.trim() ? rawDateFormat : DEFAULT_DATE_FORMAT;

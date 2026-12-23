@@ -68,13 +68,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 /**
  * Best-effort settings flush for page unload / unmount. Uses keepalive so the
- * browser can finish the request after the page goes away; never rejects.
+ * browser can finish the request after the page goes away. Resolves to true
+ * only when the server accepted the request; never rejects.
  */
 export function updateSettingsKeepalive(
   values: Record<string, unknown>,
   ownerUrl?: string | null,
-): Promise<void> {
-  if (!cachedConfig) return Promise.resolve();
+): Promise<boolean> {
+  if (!cachedConfig) return Promise.resolve(false);
   const { port, token } = cachedConfig;
   try {
     return fetch(`http://127.0.0.1:${port}/api/settings`, {
@@ -86,11 +87,11 @@ export function updateSettingsKeepalive(
       },
       body: JSON.stringify({ values, owner_url: ownerUrl ?? null }),
     }).then(
-      () => undefined,
-      () => undefined,
+      (res) => res.ok,
+      () => false,
     );
   } catch (err) {
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
 }
 

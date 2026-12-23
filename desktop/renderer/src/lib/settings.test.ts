@@ -3,7 +3,7 @@ import { EDITABLE_KEYS, INT_KEYS, buildNamePreview, buildSettingsPayload } from 
 
 // Default format "%Y-%m-%d %H:%M:%S" formatted for 2026-07-10 01:52:01, then
 // filter_name turns the time colons into dots.
-const DEFAULT_NAME = "2026-07-10 01.52.01-图集-Tsuki-婚纱都被你弄脏了";
+const DEFAULT_NAME = "2026-07-10 01.52.01-图集-Tsuki-婚纱都被你弄脏了 #日系 #温柔穿搭";
 
 describe("settings helpers", () => {
   it("lists all 28 editable keys", () => {
@@ -141,12 +141,12 @@ describe("settings helpers", () => {
       {
         name_format: "nickname type desc",
         split: "_",
-        desc_length: 8,
+        desc_length: 16,
         folder_mode: false,
       },
       "D:/Volume",
     );
-    expect(preview.file).toBe("Tsuki_图集_婚纱...脏了_1.jpeg");
+    expect(preview.file).toBe("Tsuki_图集_婚纱都被...温柔穿搭_1.jpeg");
   });
 
   it("falls back to the default name_format when invalid or empty", () => {
@@ -178,23 +178,33 @@ describe("settings helpers", () => {
     );
   });
 
-  it("truncates desc by CJK width using beautify_string rules", () => {
-    // 8 CJK chars = width 16: fits exactly at 16, truncated at 8 (half = 4).
+  it("truncates desc by CJK width at the minimum desc_length of 16", () => {
+    // Sample desc width is 32 (16 CJK + 1 space + '#' + 4 + 1 space + '#' + 8).
+    // desc_length 16 -> half = 8: 4 CJK chars on each side.
     expect(buildNamePreview({ name_format: "desc", desc_length: 16 }, "V").file).toBe(
-      "婚纱都被你弄脏了_1.jpeg",
+      "婚纱都被...温柔穿搭_1.jpeg",
     );
-    expect(buildNamePreview({ name_format: "desc", desc_length: 8 }, "V").file).toBe(
-      "婚纱...脏了_1.jpeg",
-    );
-    // Odd half rounds down: width 3 keeps only one CJK char on each side.
-    expect(buildNamePreview({ name_format: "desc", desc_length: 6 }, "V").file).toBe(
-      "婚...了_1.jpeg",
+    // Exactly the total width does not truncate.
+    expect(buildNamePreview({ name_format: "desc", desc_length: 32 }, "V").file).toBe(
+      "婚纱都被你弄脏了 #日系 #温柔穿搭_1.jpeg",
     );
   });
 
+  it("falls back to desc_length 64 when below the minimum of 16", () => {
+    const expected = "婚纱都被你弄脏了 #日系 #温柔穿搭_1.jpeg";
+    expect(buildNamePreview({ name_format: "desc", desc_length: 8 }, "V").file).toBe(expected);
+    expect(buildNamePreview({ name_format: "desc", desc_length: 15 }, "V").file).toBe(expected);
+  });
+
   it("truncates the final name by name_length using beautify_string", () => {
-    const preview = buildNamePreview({ name_length: 32 }, "V");
-    expect(preview.file).toBe("2026-07-10 01.52...婚纱都被你弄脏了_1.jpeg");
+    expect(buildNamePreview({ name_length: 32 }, "V").file).toBe(
+      "2026-07-10 01.52... #日系 #温柔穿搭_1.jpeg",
+    );
+  });
+
+  it("falls back to name_length 128 when below the minimum of 32", () => {
+    expect(buildNamePreview({ name_length: 16 }, "V").file).toBe(`${DEFAULT_NAME}_1.jpeg`);
+    expect(buildNamePreview({ name_length: 31 }, "V").file).toBe(`${DEFAULT_NAME}_1.jpeg`);
   });
 
   it("supports id, uid and mark tokens", () => {
@@ -207,14 +217,23 @@ describe("settings helpers", () => {
     expect(preview.file).toBe("7660587505700185576_1.jpeg");
   });
 
-  it("falls back to the default split when the separator is illegal", () => {
+  it("mirrors the engine cleaner rule for split validation", () => {
+    // Plain space is allowed (not in Cleaner.rule after TEXT_REPLACEMENT).
+    expect(buildNamePreview({ name_format: "nickname type", split: " " }, "V").file).toBe(
+      "Tsuki 图集_1.jpeg",
+    );
+    // Tab and NBSP are rule keys (whitespace[1:] and TEXT_REPLACEMENT) -> fallback "-".
+    expect(buildNamePreview({ name_format: "nickname type", split: "\t" }, "V").file).toBe(
+      "Tsuki-图集_1.jpeg",
+    );
+    expect(buildNamePreview({ name_format: "nickname type", split: "\u00a0" }, "V").file).toBe(
+      "Tsuki-图集_1.jpeg",
+    );
+    // Windows-illegal characters -> fallback "-".
     expect(buildNamePreview({ name_format: "nickname type", split: "/" }, "V").file).toBe(
       "Tsuki-图集_1.jpeg",
     );
     expect(buildNamePreview({ name_format: "nickname type", split: ":" }, "V").file).toBe(
-      "Tsuki-图集_1.jpeg",
-    );
-    expect(buildNamePreview({ name_format: "nickname type", split: "\t" }, "V").file).toBe(
       "Tsuki-图集_1.jpeg",
     );
     expect(buildNamePreview({ name_format: "nickname type", split: "_" }, "V").file).toBe(

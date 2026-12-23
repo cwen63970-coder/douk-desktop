@@ -47,6 +47,53 @@ function formFromSettings(settings: AppSettings): Record<string, unknown> {
   return next;
 }
 
+const PENDING_STORAGE_KEY = "douk.pendingSettings";
+
+interface PendingSettings {
+  values: Record<string, unknown>;
+  owner_url: string | null;
+}
+
+function readPendingSettings(): PendingSettings | null {
+  try {
+    const raw = window.localStorage.getItem(PENDING_STORAGE_KEY);
+    if (!raw) return null;
+    const data: unknown = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const rawValues = (data as { values?: unknown }).values;
+    const values: Record<string, unknown> = {};
+    if (rawValues && typeof rawValues === "object" && !Array.isArray(rawValues)) {
+      for (const key of EDITABLE_KEYS) {
+        const value = (rawValues as Record<string, unknown>)[key];
+        if (value !== undefined) values[key] = value;
+      }
+    }
+    const rawOwner = (data as { owner_url?: unknown }).owner_url;
+    return { values, owner_url: typeof rawOwner === "string" ? rawOwner : null };
+  } catch (err) {
+    return null;
+  }
+}
+
+function writePendingSettings(values: Record<string, unknown>, ownerUrl: string): void {
+  try {
+    window.localStorage.setItem(
+      PENDING_STORAGE_KEY,
+      JSON.stringify({ values, owner_url: ownerUrl }),
+    );
+  } catch (err) {
+    // Storage may be unavailable; the keepalive request is still attempted.
+  }
+}
+
+function clearPendingSettings(): void {
+  try {
+    window.localStorage.removeItem(PENDING_STORAGE_KEY);
+  } catch (err) {
+    // ignore storage errors
+  }
+}
+
 function numberOf(value: unknown, fallback: number): number {
   if (value === null || value === undefined || value === "") return fallback;
   const num = Number(value);
@@ -231,102 +278,176 @@ export function SettingsPage() {
   const [cookieBusy, setCookieBusy] = useState(false);
   const [inFlight, setInFlight] = useState(false);
   const [status, setStatus] = useState<SaveStatus>({ kind: "saved" });
+  const storageFormatId = useId();
+  const ownerUrlId = useId();
 
   const formRef = useRef<Record<string, unknown>>({});
   const ownerUrlRef = useRef("");
   const dirtyRef = useRef(false);
   const editSeqRef = useRef(0);
   const savingRef = useRef(false);
+  const flushingPendingRef = useRef(false);
   const pendingRef = useRef(false);
+  const pendingAppliedRef = useRef(false);
   const mountedRef = useRef(true);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    const clearTimers = () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      if (retryTimerRef.current) {
-        clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
-    };
-    const flush = () => {
-      if (!dirtyRef.current) return;
-      clearTimers();
-      void updateSettingsKeepalive(
-        buildSettingsPayload(formRef.current),
-        ownerUrlRef.current.trim(),
-      );
-    };
-    const onBeforeUnload = () => {
-      flush();
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      mountedRef.current = false;
-      clearTimers();
-      if (dirtyRef.current) {
-        // Flush pending edits when leaving the page (fire-and-forget keepalive).
-        void updateSettingsKeepalive(
-          buildSettingsPayload(formRef.current),
-          ownerUrlRef.current.trim(),
-        ).then(() => refreshSettings().catch(() => {}));
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    // Never wipe unsaved edits (e.g. when a cookie save refreshes settings meta).
-    if (!settings || dirtyRef.current) return;
-    const next = formFromSettings(settings);
-    formRef.current = next;
-    setForm(next);
-    const nextOwner = settings.owner_url || "";
-    ownerUrlRef.current = nextOwner;
-    setOwnerUrl(nextOwner);
-  }, [settings]);
-
-  const meta = settings?._meta;
-  const volume = meta?.volume || "";
-  const busy = cookieBusy || inFlight;
-
-  const clearDebounce = () => {
+  function clearDebounce() {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-  };
-  const clearRetry = () => {
+  }
+  function clearRetry() {
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-  };
-  const scheduleDebounce = () => {
+  }
+  function clearPendingRetry() {
+    if (pendingRetryTimerRef.current) {
+      clearTimeout(pendingRetryTimerRef.current);
+      pendingRetryTimerRef.current = null;
+    }
+  }
+  function clearAllTimers() {
+    clearDebounce();
+    clearRetry();
+    clearPendingRetry();
+  }
+  function scheduleDebounce() {
     clearDebounce();
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
       void runSave();
     }, DEBOUNCE_MS);
-  };
-  const scheduleRetry = () => {
+  }
+  function scheduleRetry() {
     clearRetry();
     retryTimerRef.current = setTimeout(() => {
       retryTimerRef.current = null;
       void runSave();
     }, BUSY_RETRY_MS);
-  };
+  }
+  function schedulePendingRetry() {
+    clearPendingRetry();
+    pendingRetryTimerRef.current = setTimeout(() => {
+      pendingRetryTimerRef.current = null;
+      void flushPending();
+    }, BUSY_RETRY_MS);
+  }
+
+  function flushOnLeave() {
+    if (!dirtyRef.current) return;
+    clearAllTimers();
+    const values = buildSettingsPayload(formRef.current);
+    const owner = ownerUrlRef.current.trim();
+    // Persist before sending so a rejected/blocked keepalive (e.g. 409 while a
+    // job is running) is retried the next time the settings page is opened.
+    writePendingSettings(values, owner);
+    void updateSettingsKeepalive(values, owner).then((ok) => {
+      if (!ok) return;
+      clearPendingSettings();
+      if (mountedRef.current) {
+        void refreshSettings().catch(() => {});
+      } else {
+        // Store action is safe after unmount and keeps the next visit fresh.
+        void useAppStore.getState().refreshSettings().catch(() => {});
+      }
+    });
+  }
+
+  async function flushPending() {
+    // Run the pending flush first; skip if a normal save is in flight.
+    if (flushingPendingRef.current || savingRef.current) return;
+    const pending = readPendingSettings();
+    if (!pending) return;
+    flushingPendingRef.current = true;
+    clearPendingRetry();
+    setInFlight(true);
+    try {
+      const updated = await api.updateSettings(pending.values, pending.owner_url);
+      clearPendingSettings();
+      if (!mountedRef.current) return;
+      if (!dirtyRef.current) {
+        const next = formFromSettings(updated);
+        formRef.current = next;
+        setForm(next);
+        const nextOwner = updated.owner_url || "";
+        ownerUrlRef.current = nextOwner;
+        setOwnerUrl(nextOwner);
+        setStatus({ kind: "saved" });
+      }
+      void refreshSettings().catch(() => {});
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        // A job is running: keep the pending item and retry later.
+        if (!mountedRef.current) return;
+        setStatus({ kind: "busy" });
+        schedulePendingRetry();
+      } else {
+        clearPendingSettings();
+        if (!mountedRef.current) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setToast(`之前未保存的设置保存失败：${message}`);
+      }
+    } finally {
+      flushingPendingRef.current = false;
+      if (mountedRef.current) setInFlight(false);
+      if (mountedRef.current && pendingRef.current) {
+        pendingRef.current = false;
+        void runSave();
+      }
+    }
+  }
+
+  useEffect(() => {
+    // Never wipe unsaved edits (e.g. when a cookie save refreshes settings meta).
+    if (!settings || dirtyRef.current) return;
+    let next = formFromSettings(settings);
+    let nextOwner = settings.owner_url || "";
+    if (!pendingAppliedRef.current) {
+      pendingAppliedRef.current = true;
+      // Edits flushed while leaving the previous visit may still be waiting in
+      // localStorage (e.g. a job was running); surface them so later saves keep them.
+      const pending = readPendingSettings();
+      if (pending) {
+        next = { ...next, ...pending.values };
+        if (pending.owner_url !== null) nextOwner = pending.owner_url;
+      }
+    }
+    formRef.current = next;
+    setForm(next);
+    ownerUrlRef.current = nextOwner;
+    setOwnerUrl(nextOwner);
+  }, [settings]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const onBeforeUnload = () => {
+      flushOnLeave();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    void flushPending();
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      mountedRef.current = false;
+      clearAllTimers();
+      flushOnLeave();
+    };
+  }, []);
+
+  const meta = settings?._meta;
+  const volume = meta?.volume || "";
+  const busy = cookieBusy || inFlight;
 
   async function runSave() {
     clearDebounce();
     clearRetry();
     if (!dirtyRef.current) return;
-    if (savingRef.current) {
+    if (savingRef.current || flushingPendingRef.current) {
       pendingRef.current = true;
       return;
     }
@@ -342,6 +463,9 @@ export function SettingsPage() {
       if (!mountedRef.current) return;
       if (editSeqRef.current === seqAtStart) {
         dirtyRef.current = false;
+        // A successful normal save supersedes any pending leftover.
+        clearPendingSettings();
+        clearPendingRetry();
         const next = formFromSettings(updated);
         formRef.current = next;
         setForm(next);
@@ -377,6 +501,7 @@ export function SettingsPage() {
     dirtyRef.current = true;
     editSeqRef.current += 1;
     clearRetry();
+    clearPendingRetry();
     setStatus({ kind: "dirty" });
     scheduleDebounce();
   };
@@ -607,8 +732,9 @@ export function SettingsPage() {
               description="保存动态封面（动图/视频封面）"
             />
             <div className="field">
-              <label>采集数据</label>
+              <label htmlFor={storageFormatId}>采集数据</label>
               <select
+                id={storageFormatId}
                 value={String(form.storage_format ?? "")}
                 onChange={(e) => setField("storage_format", e.target.value)}
               >
@@ -785,8 +911,9 @@ export function SettingsPage() {
           <div className="settings-card">
             <h3>我的主页链接</h3>
             <div className="field">
-              <label>我的主页链接</label>
+              <label htmlFor={ownerUrlId}>我的主页链接</label>
               <input
+                id={ownerUrlId}
                 type="text"
                 value={ownerUrl}
                 onChange={(e) => changeOwnerUrl(e.target.value)}
