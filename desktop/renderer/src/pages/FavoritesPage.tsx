@@ -74,7 +74,7 @@ export function FavoritesPage() {
 
   const current = TABS.find((item) => item.key === tab)!;
   const needsDouyinLogin = settings?._meta?.has_douyin_login === false;
-  const settingsError = settings?._meta?.settings_error;
+  const settingsError = settings?._meta?.settings_error || "";
   return (
     <div className="page">
       <div className="page-head">
@@ -153,7 +153,7 @@ export function FavoritesPage() {
             </button>
           </div>
         )}
-        {needsDouyinLogin && (
+        {needsDouyinLogin && !settingsError && (
           <div className="tiny muted" style={{ marginTop: 6 }}>需要先在设置页保存抖音登录 Cookie</div>
         )}
       </div>

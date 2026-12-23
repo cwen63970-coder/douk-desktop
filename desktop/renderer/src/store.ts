@@ -26,11 +26,14 @@ type AppState = {
 };
 
 const BOOTSTRAP_RETRY_MS = 2000;
+const TOAST_DURATION_MS = 4000;
 const WS_RETRY_INITIAL_MS = 1500;
 const WS_RETRY_MAX_MS = 10000;
+const BOOTSTRAP_ERROR_PREFIX = "无法连接后台服务";
 
 let bootstrapping = false;
 let bootstrapRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let ws: WebSocket | null = null;
 let wsGeneration = 0;
 let wsRetryDelay = WS_RETRY_INITIAL_MS;
@@ -120,7 +123,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   toast: null,
   pendingLink: null,
   setPage: (page) => set({ page }),
-  setToast: (toast) => set({ toast }),
+  setToast: (toast) => {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    set({ toast });
+    if (toast !== null) {
+      toastTimer = setTimeout(() => {
+        toastTimer = null;
+        set({ toast: null });
+      }, TOAST_DURATION_MS);
+    }
+  },
   setPendingLink: (pendingLink) => set({ pendingLink }),
   bootstrap: async () => {
     if (get().booted || bootstrapping) return;
@@ -143,11 +158,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
       if (failed) throw failed.reason;
       bootstrapping = false;
-      set({ booted: true });
+      const currentToast = get().toast;
+      if (currentToast && currentToast.startsWith(BOOTSTRAP_ERROR_PREFIX)) {
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        set({ booted: true, toast: null });
+      } else {
+        set({ booted: true });
+      }
     } catch (err) {
       bootstrapping = false;
       const message = err instanceof Error ? err.message : String(err);
-      set({ booted: false, toast: `无法连接后台服务：${message}` });
+      set({ booted: false, toast: `${BOOTSTRAP_ERROR_PREFIX}：${message}` });
       if (bootstrapRetryTimer) clearTimeout(bootstrapRetryTimer);
       bootstrapRetryTimer = setTimeout(() => {
         bootstrapRetryTimer = null;

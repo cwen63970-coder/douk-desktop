@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, thumbUrl } from "../api";
 import { formatBytes, formatDate } from "../lib/format";
 import { useAppStore } from "../store";
@@ -14,6 +14,7 @@ export function ArchivePage() {
   const [selected, setSelected] = useState<Work | null>(null);
   const [busy, setBusy] = useState(false);
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
+  const detailSeqRef = useRef(0);
 
   const authors = useMemo(() => Array.from(new Set(works.map((w) => w.author).filter(Boolean))), [works]);
   const mediaTypes = useMemo(() => Array.from(new Set(works.map((w) => w.media_type).filter(Boolean))), [works]);
@@ -26,6 +27,14 @@ export function ArchivePage() {
       return true;
     });
   }, [works, query, mediaType, author]);
+
+  useEffect(() => {
+    if (mediaType && !mediaTypes.includes(mediaType)) setMediaType("");
+  }, [mediaTypes, mediaType]);
+
+  useEffect(() => {
+    if (author && !authors.includes(author)) setAuthor("");
+  }, [authors, author]);
 
   useEffect(() => {
     if (!selected) return;
@@ -50,9 +59,13 @@ export function ArchivePage() {
   };
 
   const openDetail = async (awemeId: string) => {
+    const seq = ++detailSeqRef.current;
     try {
-      setSelected(await api.getWork(awemeId));
+      const detail = await api.getWork(awemeId);
+      if (seq !== detailSeqRef.current) return;
+      setSelected(detail);
     } catch (err) {
+      if (seq !== detailSeqRef.current) return;
       setToast(err instanceof Error ? err.message : String(err));
     }
   };
@@ -167,7 +180,7 @@ export function ArchivePage() {
           >
             <div className="drawer-head">
               <span>作品详情</span>
-              <button type="button" className="btn small" onClick={() => setSelected(null)}>关闭</button>
+              <button type="button" className="btn small" onClick={() => setSelected(null)} autoFocus>关闭</button>
             </div>
             <div className="kv">
               <span className="k">标题</span><span className="v">{selected.title || "-"}</span>

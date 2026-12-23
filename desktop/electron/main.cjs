@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, clipboard } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, clipboard } = require("electron");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -198,6 +198,7 @@ if (!gotLock) {
   app
     .whenReady()
     .then(async () => {
+      Menu.setApplicationMenu(null);
       try {
         await startSidecar();
       } catch (err) {
