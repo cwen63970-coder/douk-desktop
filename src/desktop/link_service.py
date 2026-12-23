@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+from typing import Any
+
+__all__ = ["LinkParseError", "LinkService"]
+
+
+class LinkParseError(ValueError):
+    """Raised when pasted text is not a supported Douyin/TikTok link."""
+
+
+class LinkService:
+    def __init__(self, engine):
+        self.engine = engine
+
+    @staticmethod
+    def detect_platform(text: str, platform: str = "auto") -> str:
+        if platform in ("douyin", "tiktok"):
+            return platform
+        lowered = (text or "").lower()
+        if "tiktok" in lowered:
+            return "tiktok"
+        return "douyin"
+
+    async def parse(self, text: str, platform: str = "auto") -> dict[str, Any]:
+        text = (text or "").strip()
+        if not text:
+            raise LinkParseError("请输入链接或分享文案")
+        chosen = self.detect_platform(text, platform)
+        links = self.engine.links_tiktok if chosen == "tiktok" else self.engine.links
+        expanded = await links.run(text, "")
+        if not expanded or not str(expanded).strip():
+            raise LinkParseError("未找到有效的链接")
+        expanded = str(expanded).strip()
+        if chosen == "douyin":
+            return await self._parse_douyin(links, expanded)
+        return await self._parse_tiktok(links, expanded)
+
+    async def _parse_douyin(self, links, text: str) -> dict[str, Any]:
+        sec_ids = links.user(text)
+        if sec_ids:
+            return {"platform": "douyin", "kind": "account", "sec_uid": sec_ids[0], "ids": [], "url": text}
+        is_mix, ids = links.mix(text)
+        if is_mix:
+            if not ids:
+                raise LinkParseError("合集链接解析失败")
+            return {
+                "platform": "douyin", "kind": "mix", "is_mix": True,
+                "mix_ref": ids[0], "mix_title": "", "ids": [], "url": text,
+            }
+        detail_ids = links.detail(text)
+        if detail_ids:
+            return {"platform": "douyin", "kind": "detail", "ids": detail_ids, "url": text}
+        raise LinkParseError("无法识别该抖音链接（仅支持作品、博主主页、合集）")
+
+    async def _parse_tiktok(self, links, text: str) -> dict[str, Any]:
+        sec_ids = await links.user(text)
+        if sec_ids:
+            return {"platform": "tiktok", "kind": "account", "sec_uid": sec_ids[0], "ids": [], "url": text}
+        detail_ids = await links.detail(text)
+        if detail_ids:
+            return {"platform": "tiktok", "kind": "detail", "ids": detail_ids, "url": text}
+        is_mix, ids, titles = await links.mix(text)
+        if is_mix and ids:
+            return {
+                "platform": "tiktok", "kind": "mix", "is_mix": True,
+                "mix_ref": ids[0], "mix_title": (titles[0] if titles else "") or "",
+                "ids": [], "url": text,
+            }
+        raise LinkParseError("无法识别该 TikTok 链接（仅支持作品、博主主页、合集）")
