@@ -7,10 +7,20 @@ from pathlib import Path
 __all__ = ["main", "parse_args"]
 
 
+def _port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("port must be 1-65535") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be 1-65535")
+    return port
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="DouK Desktop sidecar")
     parser.add_argument("--volume", required=True)
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=_port, required=True)
     parser.add_argument("--token", required=True)
     return parser.parse_args(argv)
 
