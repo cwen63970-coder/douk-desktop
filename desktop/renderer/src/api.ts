@@ -5,10 +5,16 @@ let cachedConfig: RuntimeConfig | null = null;
 
 export function getRuntimeConfig(): Promise<RuntimeConfig> {
   if (!configPromise) {
-    configPromise = window.douk.getConfig().then((cfg) => {
-      cachedConfig = cfg;
-      return cfg;
-    });
+    configPromise = window.douk.getConfig().then(
+      (cfg) => {
+        cachedConfig = cfg;
+        return cfg;
+      },
+      (err) => {
+        configPromise = null;
+        throw err;
+      },
+    );
   }
   return configPromise;
 }
@@ -20,14 +26,22 @@ export function thumbUrl(awemeId: string): string {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const cfg = await getRuntimeConfig();
-  const res = await fetch(`http://127.0.0.1:${cfg.port}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      "X-Desktop-Token": cfg.token,
-      ...(init.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${cfg.port}${path}`, {
+      ...init,
+      headers: {
+        ...(init.body != null ? { "Content-Type": "application/json" } : {}),
+        "X-Desktop-Token": cfg.token,
+        ...(init.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error("无法连接后台服务，请确认程序仍在运行");
+    }
+    throw err;
+  }
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {

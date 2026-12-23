@@ -10,6 +10,7 @@ const {
   buildSidecarArgs,
   newToken,
   isInsideVolume,
+  resolveCandidatePath,
 } = require("./helpers.cjs");
 
 let sidecarProcess = null;
@@ -205,7 +206,7 @@ if (!gotLock) {
       }
       ipcMain.handle("douk:config", () => runtime);
       ipcMain.handle("douk:openPath", async (_event, p) => {
-        const target = String(p || "");
+        const target = resolveCandidatePath(String(p || ""), runtime ? runtime.volume : "");
         const roots = await allowedRoots();
         if (!target || !roots.some((r) => isInsideVolume(target, r))) {
           return "Path is outside the DouK volume";
@@ -213,7 +214,7 @@ if (!gotLock) {
         return shell.openPath(target);
       });
       ipcMain.handle("douk:showItemInFolder", async (_event, p) => {
-        const target = String(p || "");
+        const target = resolveCandidatePath(String(p || ""), runtime ? runtime.volume : "");
         const roots = await allowedRoots();
         if (!target || !roots.some((r) => isInsideVolume(target, r))) return false;
         if (fs.existsSync(target)) {

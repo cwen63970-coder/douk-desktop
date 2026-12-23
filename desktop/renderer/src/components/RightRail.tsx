@@ -1,22 +1,33 @@
 import { useAppStore } from "../store";
 
-async function pasteClipboardLink() {
+async function pasteClipboardLink(setToast: (text: string | null) => void) {
   if (!window.douk?.readClipboard) return;
-  const text = await window.douk.readClipboard();
-  window.dispatchEvent(new CustomEvent("douk:paste-link", { detail: text }));
+  try {
+    const text = await window.douk.readClipboard();
+    window.dispatchEvent(new CustomEvent("douk:paste-link", { detail: text }));
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err));
+  }
 }
 
 export function RightRail() {
   const stats = useAppStore((s) => s.stats);
   const settings = useAppStore((s) => s.settings);
   const setPage = useAppStore((s) => s.setPage);
+  const setToast = useAppStore((s) => s.setToast);
   const volume = settings?._meta?.volume || "";
   const target = (settings?.root as string | null) || volume;
   const openTarget = async () => {
-    if (target && window.douk?.openPath) await window.douk.openPath(target);
+    if (!target || !window.douk?.openPath) return;
+    try {
+      const result = await window.douk.openPath(target);
+      if (result) setToast(result);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err));
+    }
   };
   const paste = async () => {
-    await pasteClipboardLink();
+    await pasteClipboardLink(setToast);
     setPage("home");
   };
   return (

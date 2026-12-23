@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { api } from "../api";
 import { kindLabel } from "../lib/format";
 import { useAppStore } from "../store";
@@ -19,16 +20,23 @@ export function JobCard({ job }: { job: Job }) {
   const refreshJobs = useAppStore((s) => s.refreshJobs);
   const refreshStats = useAppStore((s) => s.refreshStats);
   const refreshWorks = useAppStore((s) => s.refreshWorks);
+  const [busy, setBusy] = useState(false);
   const done = job.success + job.skipped + job.failed;
   const pct = job.total > 0 ? Math.min(100, Math.round((done / job.total) * 100)) : job.status === "completed" ? 100 : 0;
   const runAction = async (fn: () => Promise<unknown>, message: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await fn();
       setToast(message);
-      await Promise.all([refreshJobs(), refreshStats(), refreshWorks()]);
     } catch (err) {
       setToast(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+      return;
     }
+    // Refresh failures must not replace the success toast.
+    await Promise.allSettled([refreshJobs(), refreshStats(), refreshWorks()]);
+    setBusy(false);
   };
   const active = ["queued", "parsing", "collecting", "running"].includes(job.status);
   const retryable = ["partial", "failed", "cancelled"].includes(job.status);
@@ -54,12 +62,12 @@ export function JobCard({ job }: { job: Job }) {
       {(active || retryable) && (
         <div className="job-actions">
           {active && (
-            <button className="btn small" onClick={() => runAction(() => api.cancelJob(job.id), "已请求取消")}>
+            <button className="btn small" disabled={busy} onClick={() => runAction(() => api.cancelJob(job.id), "已请求取消")}>
               取消
             </button>
           )}
           {retryable && (
-            <button className="btn small primary" onClick={() => runAction(() => api.retryJob(job.id), "已重新加入队列")}>
+            <button className="btn small primary" disabled={busy} onClick={() => runAction(() => api.retryJob(job.id), "已重新加入队列")}>
               重试
             </button>
           )}

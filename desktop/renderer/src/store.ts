@@ -23,6 +23,17 @@ type AppState = {
   applyEvent: (event: any) => void;
 };
 
+const BOOTSTRAP_RETRY_MS = 2000;
+const WS_RETRY_INITIAL_MS = 1500;
+const WS_RETRY_MAX_MS = 10000;
+
+let bootstrapping = false;
+let bootstrapRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let ws: WebSocket | null = null;
+let wsGeneration = 0;
+let wsRetryDelay = WS_RETRY_INITIAL_MS;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
 function upsertJob(jobs: Job[], job: Job): Job[] {
   const index = jobs.findIndex((item) => item.id === job.id);
   if (index < 0) return [job, ...jobs];
@@ -31,17 +42,68 @@ function upsertJob(jobs: Job[], job: Job): Job[] {
   return next;
 }
 
+function scheduleReconnect(cfg: RuntimeConfig, get: () => AppState, generation: number) {
+  if (generation !== wsGeneration || wsReconnectTimer) return;
+  const delay = wsRetryDelay;
+  wsRetryDelay = Math.min(wsRetryDelay * 2, WS_RETRY_MAX_MS);
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    connectEvents(cfg, get);
+  }, delay);
+}
+
 function connectEvents(cfg: RuntimeConfig, get: () => AppState) {
-  const ws = new WebSocket(`ws://127.0.0.1:${cfg.port}/ws?token=${encodeURIComponent(cfg.token)}`);
-  ws.onmessage = (ev) => {
+  wsGeneration += 1;
+  const generation = wsGeneration;
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (ws) {
+    const previous = ws;
+    ws = null;
+    previous.onopen = null;
+    previous.onmessage = null;
+    previous.onclose = null;
+    previous.onerror = null;
+    try {
+      previous.close();
+    } catch (err) {
+      // ignore close errors on stale socket
+    }
+  }
+  if (typeof WebSocket === "undefined") return;
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket(`ws://127.0.0.1:${cfg.port}/ws?token=${encodeURIComponent(cfg.token)}`);
+  } catch (err) {
+    scheduleReconnect(cfg, get, generation);
+    return;
+  }
+  ws = socket;
+  socket.onopen = () => {
+    if (generation !== wsGeneration) return;
+    wsRetryDelay = WS_RETRY_INITIAL_MS;
+    // Re-sync state to catch events missed while disconnected.
+    void get().refreshJobs().catch(() => {});
+    void get().refreshStats().catch(() => {});
+    void get().refreshWorks().catch(() => {});
+  };
+  socket.onmessage = (ev) => {
+    if (generation !== wsGeneration) return;
     try {
       get().applyEvent(JSON.parse(ev.data));
     } catch (err) {
       // ignore malformed event
     }
   };
-  ws.onclose = () => {
-    setTimeout(() => connectEvents(cfg, get), 1500);
+  socket.onerror = () => {
+    // onclose follows; reconnect handled there
+  };
+  socket.onclose = () => {
+    if (generation !== wsGeneration) return;
+    ws = null;
+    scheduleReconnect(cfg, get, generation);
   };
 }
 
@@ -57,17 +119,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPage: (page) => set({ page }),
   setToast: (toast) => set({ toast }),
   bootstrap: async () => {
-    if (get().booted) return;
-    set({ booted: true });
-    const cfg = await getRuntimeConfig();
-    set({ cfg });
-    await Promise.all([
-      get().refreshJobs(),
-      get().refreshStats(),
-      get().refreshWorks(),
-      get().refreshSettings(),
-    ]);
-    connectEvents(cfg, get);
+    if (get().booted || bootstrapping) return;
+    bootstrapping = true;
+    if (bootstrapRetryTimer) {
+      clearTimeout(bootstrapRetryTimer);
+      bootstrapRetryTimer = null;
+    }
+    try {
+      const cfg = await getRuntimeConfig();
+      set({ cfg });
+      // Connect as soon as config is available; refreshes run in parallel.
+      connectEvents(cfg, get);
+      const results = await Promise.allSettled([
+        get().refreshJobs(),
+        get().refreshStats(),
+        get().refreshWorks(),
+        get().refreshSettings(),
+      ]);
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failed) throw failed.reason;
+      bootstrapping = false;
+      set({ booted: true });
+    } catch (err) {
+      bootstrapping = false;
+      const message = err instanceof Error ? err.message : String(err);
+      set({ booted: false, toast: `无法连接后台服务：${message}` });
+      if (bootstrapRetryTimer) clearTimeout(bootstrapRetryTimer);
+      bootstrapRetryTimer = setTimeout(() => {
+        bootstrapRetryTimer = null;
+        void get().bootstrap();
+      }, BOOTSTRAP_RETRY_MS);
+    }
   },
   refreshJobs: async () => set({ jobs: await api.listJobs() }),
   refreshStats: async () => set({ stats: await api.todayStats() }),
@@ -78,13 +160,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (event.type === "job.updated" && event.job) {
       set((state) => ({ jobs: upsertJob(state.jobs, event.job as Job) }));
       if (["completed", "partial", "failed", "cancelled"].includes(event.job.status)) {
-        void get().refreshStats();
-        void get().refreshWorks();
+        void get().refreshStats().catch(() => {});
+        void get().refreshWorks().catch(() => {});
       }
     } else if (event.type === "stats.updated" && event.stats) {
       set({ stats: event.stats as Stats });
     } else if (event.type === "archive.updated") {
-      void get().refreshWorks();
+      void get().refreshWorks().catch(() => {});
     }
   },
 }));

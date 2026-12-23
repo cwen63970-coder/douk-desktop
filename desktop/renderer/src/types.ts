@@ -68,6 +68,7 @@ export interface SettingsMeta {
   has_douyin_login: boolean;
   has_tiktok_cookie: boolean;
   has_tiktok_login: boolean;
+  settings_error?: string;
 }
 
 export interface AppSettings {
@@ -109,7 +110,7 @@ declare global {
     douk: {
       getConfig: () => Promise<RuntimeConfig>;
       openPath: (p: string) => Promise<string>;
-      showItemInFolder: (p: string) => Promise<void>;
+      showItemInFolder: (p: string) => Promise<boolean | void>;
       copyText: (text: string) => Promise<boolean>;
       readClipboard: () => Promise<string>;
     };

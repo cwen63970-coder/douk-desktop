@@ -10,6 +10,7 @@ const {
   buildSidecarArgs,
   newToken,
   isInsideVolume,
+  resolveCandidatePath,
 } = require("./helpers.cjs");
 
 test("findFreePort returns a usable port", async () => {
@@ -93,4 +94,24 @@ test("isInsideVolume validates paths against the volume", (t) => {
   assert.equal(isInsideVolume("", volume), false);
   assert.equal(isInsideVolume(null, volume), false);
   assert.equal(isInsideVolume(undefined, volume), false);
+});
+
+test("resolveCandidatePath resolves relative paths against the volume", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "douk-cand-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const volume = path.join(tmp, "Volume");
+  const absolute = path.join(volume, "downloads", "a.mp4");
+  // Absolute candidates pass through unchanged
+  assert.equal(resolveCandidatePath(absolute, volume), absolute);
+  // Relative candidates resolve against the volume and stay inside it
+  const relative = resolveCandidatePath("downloads", volume);
+  assert.equal(relative, path.join(volume, "downloads"));
+  assert.equal(isInsideVolume(relative, volume), true);
+  // Traversal still resolves and is then rejected by isInsideVolume
+  const escaped = resolveCandidatePath("../outside", volume);
+  assert.equal(isInsideVolume(escaped, volume), false);
+  // Empty / nullish / NUL candidates rejected
+  assert.equal(resolveCandidatePath("", volume), "");
+  assert.equal(resolveCandidatePath(null, volume), "");
+  assert.equal(resolveCandidatePath("downloads\0x", volume), "");
 });

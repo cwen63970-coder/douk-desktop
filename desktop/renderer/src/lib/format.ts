@@ -1,7 +1,7 @@
 export function formatBytes(n?: number | null): string {
-  if (n == null || Number.isNaN(n)) return "-";
+  if (n == null || !Number.isFinite(n)) return "-";
   if (n < 1024) return `${n} B`;
-  const units = ["KB", "MB", "GB"];
+  const units = ["KB", "MB", "GB", "TB"];
   let value = n / 1024;
   let index = 0;
   while (value >= 1024 && index < units.length - 1) {

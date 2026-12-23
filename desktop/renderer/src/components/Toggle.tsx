@@ -14,6 +14,7 @@ export function Toggle({
         type="button"
         className={`switch ${checked ? "on" : ""}`}
         aria-pressed={checked}
+        aria-label={label}
         onClick={() => onChange(!checked)}
       >
         <i />

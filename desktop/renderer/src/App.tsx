@@ -11,6 +11,12 @@ import { useAppStore, type PageKey } from "./store";
 
 const RAIL_PAGES: PageKey[] = ["home", "queue", "tasks"];
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 export function App() {
   const page = useAppStore((s) => s.page);
   const toast = useAppStore((s) => s.toast);
@@ -23,11 +29,15 @@ export function App() {
 
   useEffect(() => {
     const onKey = async (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "v") {
-        event.preventDefault();
+      if (!(event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "v")) return;
+      if (event.repeat || isEditableTarget(event.target)) return;
+      event.preventDefault();
+      try {
         const text = await window.douk?.readClipboard?.();
         if (text) window.dispatchEvent(new CustomEvent("douk:paste-link", { detail: text }));
         useAppStore.getState().setPage("home");
+      } catch (err) {
+        useAppStore.getState().setToast(err instanceof Error ? err.message : String(err));
       }
     };
     window.addEventListener("keydown", onKey);

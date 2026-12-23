@@ -59,6 +59,14 @@ function isInsideVolume(candidate, volume) {
   return c.startsWith(prefix);
 }
 
+function resolveCandidatePath(candidate, volume) {
+  if (typeof candidate !== "string" || !candidate) return "";
+  if (candidate.includes("\0")) return "";
+  if (path.isAbsolute(candidate)) return candidate;
+  if (typeof volume !== "string" || !volume || !path.isAbsolute(volume)) return candidate;
+  return path.resolve(volume, candidate);
+}
+
 module.exports = {
   findFreePort,
   resolveVolume,
@@ -66,4 +74,5 @@ module.exports = {
   buildSidecarArgs,
   newToken,
   isInsideVolume,
+  resolveCandidatePath,
 };
