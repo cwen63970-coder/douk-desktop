@@ -8,6 +8,8 @@ const {
   resolveVolume,
   resolveSidecarPath,
   buildSidecarArgs,
+  newToken,
+  isInsideVolume,
 } = require("./helpers.cjs");
 
 test("findFreePort returns a usable port", async () => {
@@ -15,11 +17,12 @@ test("findFreePort returns a usable port", async () => {
   assert.ok(Number.isInteger(port) && port > 0 && port < 65536);
 });
 
-test("resolveVolume prefers env, then legacy, then userData", () => {
+test("resolveVolume prefers env, then legacy, then userData", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "douk-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   assert.equal(
     resolveVolume({ DOUK_VOLUME: "X:/custom" }, tmp, { legacyPath: "Z:/nope" }),
-    "X:/custom",
+    path.resolve("X:/custom"),
   );
   const legacy = path.join(tmp, "legacy");
   fs.mkdirSync(legacy, { recursive: true });
@@ -46,4 +49,47 @@ test("buildSidecarArgs and resolveSidecarPath", () => {
     isPackaged: true, resourcesPath: "A:/res", appPath: "x", env: { DOUK_SIDECAR: "B:/s.exe" },
   });
   assert.equal(override, "B:/s.exe");
+});
+
+test("newToken returns 48 hex chars and is unique", () => {
+  const a = newToken();
+  const b = newToken();
+  assert.match(a, /^[0-9a-f]{48}$/);
+  assert.match(b, /^[0-9a-f]{48}$/);
+  assert.notEqual(a, b);
+});
+
+test("isInsideVolume validates paths against the volume", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "douk-vol-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const volume = path.join(tmp, "Volume");
+  const sibling = path.join(tmp, "Volume2");
+  fs.mkdirSync(path.join(volume, "downloads"), { recursive: true });
+  fs.mkdirSync(sibling, { recursive: true });
+
+  // Inside (including the volume root itself)
+  assert.equal(isInsideVolume(volume, volume), true);
+  assert.equal(isInsideVolume(path.join(volume, "downloads", "a.mp4"), volume), true);
+  assert.equal(isInsideVolume(path.join(volume, "a", "..", "b.mp4"), volume), true);
+  // Case-insensitive on win32
+  if (process.platform === "win32") {
+    assert.equal(isInsideVolume(path.join(volume.toUpperCase(), "downloads"), volume), true);
+  }
+
+  // Traversal escape
+  assert.equal(isInsideVolume(path.join(volume, "..", "outside.txt"), volume), false);
+  assert.equal(isInsideVolume(path.join(volume, "downloads", "..", "..", "Volume2", "x"), volume), false);
+  // Sibling prefix must not match
+  assert.equal(isInsideVolume(path.join(sibling, "x.mp4"), volume), false);
+  assert.equal(isInsideVolume(path.join(tmp, "Volumex"), volume), false);
+  // Relative paths rejected
+  assert.equal(isInsideVolume("downloads/a.mp4", volume), false);
+  assert.equal(isInsideVolume("..\\outside", volume), false);
+  // UNC paths rejected
+  assert.equal(isInsideVolume("\\\\server\\share\\Volume\\a.mp4", volume), false);
+  assert.equal(isInsideVolume("//server/share/Volume/a.mp4", volume), false);
+  // Non-strings / empty rejected
+  assert.equal(isInsideVolume("", volume), false);
+  assert.equal(isInsideVolume(null, volume), false);
+  assert.equal(isInsideVolume(undefined, volume), false);
 });

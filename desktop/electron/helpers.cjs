@@ -18,7 +18,7 @@ function findFreePort() {
 }
 
 function resolveVolume(env, userData, options = {}) {
-  if (env && env.DOUK_VOLUME) return env.DOUK_VOLUME;
+  if (env && env.DOUK_VOLUME) return path.resolve(env.DOUK_VOLUME);
   const legacy = options.legacyPath || LEGACY_VOLUME;
   if (fs.existsSync(path.join(legacy, "settings.json"))) return legacy;
   const own = path.join(userData, "Volume");
@@ -40,10 +40,30 @@ function newToken() {
   return crypto.randomBytes(24).toString("hex");
 }
 
+function isInsideVolume(candidate, volume) {
+  if (typeof candidate !== "string" || typeof volume !== "string") return false;
+  if (!candidate || !volume) return false;
+  if (candidate.includes("\0") || volume.includes("\0")) return false;
+  // Reject relative paths and UNC paths (\\server\share, //server/share, \\?\...)
+  if (!path.isAbsolute(candidate)) return false;
+  if (/^[\\/]{2}/.test(candidate)) return false;
+  if (!path.isAbsolute(volume) || /^[\\/]{2}/.test(volume)) return false;
+
+  const resolvedCandidate = path.resolve(candidate);
+  const resolvedVolume = path.resolve(volume);
+  const caseInsensitive = process.platform === "win32";
+  const c = caseInsensitive ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+  const v = caseInsensitive ? resolvedVolume.toLowerCase() : resolvedVolume;
+  if (c === v) return true;
+  const prefix = v.endsWith(path.sep) ? v : v + path.sep;
+  return c.startsWith(prefix);
+}
+
 module.exports = {
   findFreePort,
   resolveVolume,
   resolveSidecarPath,
   buildSidecarArgs,
   newToken,
+  isInsideVolume,
 };

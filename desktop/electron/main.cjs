@@ -1,13 +1,15 @@
-const { app, BrowserWindow, ipcMain, shell, clipboard } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell, clipboard } = require("electron");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const {
   findFreePort,
   resolveVolume,
   resolveSidecarPath,
   buildSidecarArgs,
   newToken,
+  isInsideVolume,
 } = require("./helpers.cjs");
 
 let sidecarProcess = null;
@@ -45,6 +47,7 @@ async function waitForHealth(port, token, timeoutMs = 20000) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`, {
         headers: { "X-Desktop-Token": token },
+        signal: AbortSignal.timeout(2000),
       });
       if (res.ok) return true;
     } catch (err) {
@@ -107,48 +110,110 @@ function createWindow() {
     },
   });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const allowedOrigin = devUrl ? new URL(devUrl).origin : null;
+  const allowedFileHref = devUrl
+    ? null
+    : pathToFileURL(path.join(__dirname, "..", "renderer", "dist", "index.html")).href;
+
+  const isAllowedUrl = (rawUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (err) {
+      return false;
+    }
+    if (devUrl) {
+      return parsed.origin === allowedOrigin;
+    }
+    if (parsed.protocol !== "file:") return false;
+    parsed.hash = "";
+    parsed.search = "";
+    return parsed.href === allowedFileHref;
+  };
+
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedUrl(url)) event.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: "deny" };
+  });
+  win.webContents.on("will-attach-webview", (event) => {
+    event.preventDefault();
+  });
+
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, "..", "renderer", "dist", "index.html"));
+}
+
+function reportStartupError(err) {
+  const message = err && err.stack ? err.stack : String(err);
+  console.error(err);
+  try {
+    dialog.showErrorBox("DouK Desktop", message);
+  } catch (dialogErr) {
+    // ignore dialog failures
+  }
+  app.quit();
 }
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.whenReady().then(async () => {
-    try {
-      await startSidecar();
-    } catch (err) {
-      console.error(err);
-      app.quit();
-      return;
+  app.on("second-instance", () => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w) {
+      if (w.isMinimized()) w.restore();
+      w.focus();
     }
-    ipcMain.handle("douk:config", () => runtime);
-    ipcMain.handle("douk:openPath", async (_event, p) => shell.openPath(String(p || "")));
-    ipcMain.handle("douk:showItemInFolder", async (_event, p) => {
-      const target = String(p || "");
-      if (!target) return false;
-      if (fs.existsSync(target)) {
-        shell.showItemInFolder(target);
-        return true;
-      }
-      const dir = path.dirname(target);
-      if (dir && dir !== target && fs.existsSync(dir)) {
-        const err = await shell.openPath(dir);
-        return !err;
-      }
-      return false;
-    });
-    ipcMain.handle("douk:copyText", (_event, text) => {
-      clipboard.writeText(String(text || ""));
-      return true;
-    });
-    ipcMain.handle("douk:readClipboard", () => clipboard.readText());
-    createWindow();
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
-    });
   });
+  app
+    .whenReady()
+    .then(async () => {
+      try {
+        await startSidecar();
+      } catch (err) {
+        reportStartupError(err);
+        return;
+      }
+      ipcMain.handle("douk:config", () => runtime);
+      ipcMain.handle("douk:openPath", async (_event, p) => {
+        const target = String(p || "");
+        if (!runtime || !isInsideVolume(target, runtime.volume)) {
+          return "Path is outside the DouK volume";
+        }
+        return shell.openPath(target);
+      });
+      ipcMain.handle("douk:showItemInFolder", async (_event, p) => {
+        const target = String(p || "");
+        if (!target || !runtime || !isInsideVolume(target, runtime.volume)) return false;
+        if (fs.existsSync(target)) {
+          shell.showItemInFolder(target);
+          return true;
+        }
+        const dir = path.dirname(target);
+        if (dir && dir !== target && isInsideVolume(dir, runtime.volume) && fs.existsSync(dir)) {
+          const err = await shell.openPath(dir);
+          return !err;
+        }
+        return false;
+      });
+      ipcMain.handle("douk:copyText", (_event, text) => {
+        clipboard.writeText(String(text || ""));
+        return true;
+      });
+      ipcMain.handle("douk:readClipboard", () => clipboard.readText());
+      createWindow();
+      app.on("activate", () => {
+        if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      });
+    })
+    .catch((err) => {
+      reportStartupError(err);
+    });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
