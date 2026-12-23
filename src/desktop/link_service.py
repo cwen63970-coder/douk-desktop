@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 __all__ = ["LinkParseError", "LinkService"]
 
 _URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_TIKTOK_PROFILE_URL = re.compile(r"https?://www\.tiktok\.com/@[^\s/?#]+/?(?:\?[^\s]*)?")
 
 
 class LinkParseError(ValueError):
@@ -38,8 +39,6 @@ class LinkService:
         lowered = text.lower()
         if "tiktok" in lowered:
             return "tiktok"
-        if "douyin" in lowered:
-            return "douyin"
         return "douyin"
 
     async def parse(self, text: str, platform: str = "auto") -> dict[str, Any]:
@@ -88,7 +87,10 @@ class LinkService:
                     "mix_ref": ids[0], "mix_title": (titles[0] if titles else "") or "",
                     "ids": [], "url": text,
                 }
-        sec_ids = await links.user(text)
-        if sec_ids:
-            return {"platform": "tiktok", "kind": "account", "sec_uid": sec_ids[0], "ids": [], "url": text}
+        # Upstream user() matches any /@user/... URL, so only treat bare profile
+        # URLs as accounts (live / short-id / non-mix collection links stay errors).
+        if any(_TIKTOK_PROFILE_URL.fullmatch(url) for url in _URL.findall(text)):
+            sec_ids = await links.user(text)
+            if sec_ids:
+                return {"platform": "tiktok", "kind": "account", "sec_uid": sec_ids[0], "ids": [], "url": text}
         raise LinkParseError("无法识别该 TikTok 链接（仅支持作品、博主主页、合集）")

@@ -42,9 +42,9 @@ class FakeDouyinLinks:
 
 
 class FakeTikTokLinks:
-    """Mimics upstream ExtractorTikTok (async, profile link matches any /@user/... URL)."""
+    """Mimics upstream ExtractorTikTok (async; account lookup only for bare profile URLs)."""
 
-    _account = re.compile(r"https?://www\.tiktok\.com/@[^\s/]+")
+    _profile = re.compile(r"https?://www\.tiktok\.com/@[^\s/?#]+/?(?:\?[^\s]*)?")
     _detail = re.compile(r"https?://www\.tiktok\.com/@[^\s/]+/(?:video|photo)/(\d{19})")
     _mix = re.compile(r"https?://www\.tiktok\.com/@\S+/(?:playlist|collection)/(.+?)-(\d{19})")
 
@@ -59,7 +59,8 @@ class FakeTikTokLinks:
 
     async def user(self, text):
         self.calls.append(("user", text))
-        return [self.sec_uid] if self._account.search(text) else []
+        tokens = re.findall(r"https?://\S+", text)
+        return [self.sec_uid] if any(self._profile.fullmatch(t) for t in tokens) else []
 
     async def detail(self, text):
         self.calls.append(("detail", text))
@@ -158,6 +159,31 @@ def test_parse_tiktok_detail_playlist_account():
             assert out["kind"] == "account" and out["sec_uid"] == "MS4wTTA"
             assert out["ids"] == []
             assert "mix" not in _call_names(links)
+
+    asyncio.run(scenario())
+
+
+def test_parse_tiktok_rejects_non_profile_paths():
+    async def scenario():
+        for url in (
+            "https://www.tiktok.com/@a/live",
+            "https://www.tiktok.com/@a/video/12345",
+            "https://www.tiktok.com/@a/collection/name",
+        ):
+            links = FakeTikTokLinks(expanded=url)
+            with pytest.raises(LinkParseError, match="无法识别该 TikTok 链接"):
+                await LinkService(_engine(tiktok=links)).parse(url)
+            assert "user" not in _call_names(links)
+
+        # bare profile URLs (with query string) are still accounts
+        for url in (
+            "https://www.tiktok.com/@a?is_from_webapp=1",
+            "https://www.tiktok.com/@a/?lang=en",
+        ):
+            links = FakeTikTokLinks(expanded=url, sec_uid="MS4wTTA")
+            out = await LinkService(_engine(tiktok=links)).parse(url)
+            assert out["kind"] == "account" and out["sec_uid"] == "MS4wTTA"
+            assert "user" in _call_names(links)
 
     asyncio.run(scenario())
 
