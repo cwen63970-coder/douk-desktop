@@ -96,6 +96,27 @@ async function startSidecar() {
   return runtime;
 }
 
+async function allowedRoots() {
+  if (!runtime) return [];
+  const roots = [runtime.volume];
+  try {
+    const res = await fetch(`http://127.0.0.1:${runtime.port}/api/settings`, {
+      headers: { "X-Desktop-Token": runtime.token },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const root = data && data.root;
+      if (typeof root === "string" && root.trim() !== "") {
+        roots.push(path.resolve(runtime.volume, root));
+      }
+    }
+  } catch (err) {
+    // fail closed: only the volume itself is allowed
+  }
+  return roots;
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
@@ -132,6 +153,9 @@ function createWindow() {
   };
 
   win.webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedUrl(url)) event.preventDefault();
+  });
+  win.webContents.on("will-redirect", (event, url) => {
     if (!isAllowedUrl(url)) event.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -182,20 +206,22 @@ if (!gotLock) {
       ipcMain.handle("douk:config", () => runtime);
       ipcMain.handle("douk:openPath", async (_event, p) => {
         const target = String(p || "");
-        if (!runtime || !isInsideVolume(target, runtime.volume)) {
+        const roots = await allowedRoots();
+        if (!target || !roots.some((r) => isInsideVolume(target, r))) {
           return "Path is outside the DouK volume";
         }
         return shell.openPath(target);
       });
       ipcMain.handle("douk:showItemInFolder", async (_event, p) => {
         const target = String(p || "");
-        if (!target || !runtime || !isInsideVolume(target, runtime.volume)) return false;
+        const roots = await allowedRoots();
+        if (!target || !roots.some((r) => isInsideVolume(target, r))) return false;
         if (fs.existsSync(target)) {
           shell.showItemInFolder(target);
           return true;
         }
         const dir = path.dirname(target);
-        if (dir && dir !== target && isInsideVolume(dir, runtime.volume) && fs.existsSync(dir)) {
+        if (dir && dir !== target && roots.some((r) => isInsideVolume(dir, r)) && fs.existsSync(dir)) {
           const err = await shell.openPath(dir);
           return !err;
         }

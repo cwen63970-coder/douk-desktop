@@ -76,9 +76,10 @@ test("isInsideVolume validates paths against the volume", (t) => {
     assert.equal(isInsideVolume(path.join(volume.toUpperCase(), "downloads"), volume), true);
   }
 
-  // Traversal escape
-  assert.equal(isInsideVolume(path.join(volume, "..", "outside.txt"), volume), false);
-  assert.equal(isInsideVolume(path.join(volume, "downloads", "..", "..", "Volume2", "x"), volume), false);
+  // Traversal escape (raw unnormalized strings, not path.join which pre-normalizes)
+  assert.equal(isInsideVolume(volume + "/../outside.txt", volume), false);
+  assert.equal(isInsideVolume(volume + "\\..\\outside.txt", volume), false);
+  assert.equal(isInsideVolume(volume + "/downloads/../../Volume2/x", volume), false);
   // Sibling prefix must not match
   assert.equal(isInsideVolume(path.join(sibling, "x.mp4"), volume), false);
   assert.equal(isInsideVolume(path.join(tmp, "Volumex"), volume), false);
