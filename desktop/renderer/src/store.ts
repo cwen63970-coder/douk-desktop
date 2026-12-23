@@ -13,8 +13,10 @@ type AppState = {
   works: Work[];
   settings: AppSettings | null;
   toast: string | null;
+  pendingLink: string | null;
   setPage: (page: PageKey) => void;
   setToast: (text: string | null) => void;
+  setPendingLink: (text: string | null) => void;
   bootstrap: () => Promise<void>;
   refreshJobs: () => Promise<void>;
   refreshStats: () => Promise<void>;
@@ -116,8 +118,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   works: [],
   settings: null,
   toast: null,
+  pendingLink: null,
   setPage: (page) => set({ page }),
   setToast: (toast) => set({ toast }),
+  setPendingLink: (pendingLink) => set({ pendingLink }),
   bootstrap: async () => {
     if (get().booted || bootstrapping) return;
     bootstrapping = true;

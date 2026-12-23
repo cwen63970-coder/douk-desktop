@@ -4,7 +4,10 @@ async function pasteClipboardLink(setToast: (text: string | null) => void) {
   if (!window.douk?.readClipboard) return;
   try {
     const text = await window.douk.readClipboard();
-    window.dispatchEvent(new CustomEvent("douk:paste-link", { detail: text }));
+    if (!text || !text.trim()) return;
+    const state = useAppStore.getState();
+    state.setPendingLink(text);
+    state.setPage("home");
   } catch (err) {
     setToast(err instanceof Error ? err.message : String(err));
   }
@@ -28,7 +31,6 @@ export function RightRail() {
   };
   const paste = async () => {
     await pasteClipboardLink(setToast);
-    setPage("home");
   };
   return (
     <aside className="right-rail">

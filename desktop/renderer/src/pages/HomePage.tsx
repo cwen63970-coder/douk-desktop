@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, thumbUrl } from "../api";
 import { JobCard } from "../components/JobCard";
 import { formatBytes, kindLabel } from "../lib/format";
@@ -34,6 +34,8 @@ function buildOptions(parsed: ParsedLink | null, options: Options): Record<strin
 export function HomePage() {
   const jobs = useAppStore((s) => s.jobs);
   const works = useAppStore((s) => s.works);
+  const pendingLink = useAppStore((s) => s.pendingLink);
+  const setPendingLink = useAppStore((s) => s.setPendingLink);
   const setToast = useAppStore((s) => s.setToast);
   const refreshJobs = useAppStore((s) => s.refreshJobs);
   const refreshStats = useAppStore((s) => s.refreshStats);
@@ -41,53 +43,81 @@ export function HomePage() {
   const [text, setText] = useState("");
   const [parsed, setParsed] = useState<ParsedLink | null>(null);
   const [parseError, setParseError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"detect" | "submit" | null>(null);
   const [showOptions, setShowOptions] = useState(false);
   const [options, setOptions] = useState<Options>(DEFAULT_OPTIONS);
+  const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
+  const busy = busyAction !== null;
+  const busyRef = useRef(false);
+  const textRef = useRef("");
+  const parseSeqRef = useRef(0);
+
+  const updateText = (value: string) => {
+    textRef.current = value;
+    setText(value);
+    parseSeqRef.current += 1;
+    setParsed(null);
+    setParseError("");
+  };
 
   useEffect(() => {
-    const handler = (event: Event) => {
-      const detail = (event as CustomEvent<string>).detail || "";
-      setText(detail);
-      setParsed(null);
-      setParseError("");
-    };
-    window.addEventListener("douk:paste-link", handler);
-    return () => window.removeEventListener("douk:paste-link", handler);
-  }, []);
+    if (pendingLink === null) return;
+    textRef.current = pendingLink;
+    parseSeqRef.current += 1;
+    setText(pendingLink);
+    setParsed(null);
+    setParseError("");
+    setPendingLink(null);
+  }, [pendingLink, setPendingLink]);
 
   const recentJobs = useMemo(() => jobs.slice(0, 4), [jobs]);
   const recentWorks = useMemo(() => works.slice(0, 8), [works]);
 
   const detect = async () => {
-    if (!text.trim()) return;
-    setBusy(true);
+    const trimmed = text.trim();
+    if (!trimmed || busyRef.current) return;
+    const seq = ++parseSeqRef.current;
+    busyRef.current = true;
+    setBusyAction("detect");
     setParseError("");
     try {
-      const result = await api.parseLink(text.trim());
+      const result = await api.parseLink(trimmed);
+      if (seq !== parseSeqRef.current || trimmed !== textRef.current.trim()) return;
       setParsed(result);
     } catch (err) {
+      if (seq !== parseSeqRef.current || trimmed !== textRef.current.trim()) return;
       setParsed(null);
       setParseError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      setBusyAction(null);
     }
   };
 
   const submit = async () => {
-    if (!text.trim()) return;
-    setBusy(true);
+    const trimmed = text.trim();
+    if (!trimmed || busyRef.current) return;
+    busyRef.current = true;
+    setBusyAction("submit");
     try {
-      await api.createJob(text.trim(), "auto", buildOptions(parsed, options));
-      setToast("已加入任务队列");
+      try {
+        await api.createJob(trimmed, "auto", buildOptions(parsed, options));
+      } catch (err) {
+        setToast(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      parseSeqRef.current += 1;
+      textRef.current = "";
       setText("");
       setParsed(null);
       setParseError("");
-      await Promise.all([refreshJobs(), refreshStats(), refreshWorks()]);
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err));
+      setOptions(DEFAULT_OPTIONS);
+      setToast("已加入任务队列");
+      // Refresh failures must not replace the success toast; WS resyncs state.
+      await Promise.allSettled([refreshJobs(), refreshStats(), refreshWorks()]);
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      setBusyAction(null);
     }
   };
 
@@ -98,14 +128,26 @@ export function HomePage() {
         <div className="hero-row">
           <input
             className="link-input"
+            aria-label="链接或分享文案"
             placeholder="https://www.douyin.com/video/… 或 https://v.douyin.com/… 或分享文案"
             value={text}
-            onChange={(event) => { setText(event.target.value); setParsed(null); setParseError(""); }}
-            onKeyDown={(event) => { if (event.key === "Enter") void detect(); }}
+            onChange={(event) => updateText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return;
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (busyRef.current) return;
+              void detect();
+            }}
           />
-          <button className="btn" onClick={detect} disabled={busy || !text.trim()}>检测链接</button>
-          <button className="btn primary" onClick={submit} disabled={busy || !text.trim()}>开始下载</button>
-          <button className="btn ghost" onClick={() => setShowOptions((value) => !value)}>⚙ 本次选项</button>
+          <button className="btn" onClick={detect} disabled={busy || !text.trim()}>
+            {busyAction === "detect" ? "检测中…" : "检测链接"}
+          </button>
+          <button className="btn primary" onClick={submit} disabled={busy || !text.trim()}>
+            {busyAction === "submit" ? "提交中…" : "开始下载"}
+          </button>
+          <button className="btn ghost" aria-expanded={showOptions} onClick={() => setShowOptions((value) => !value)}>
+            ⚙ 本次选项
+          </button>
         </div>
         <div className="chips">
           <span className="tiny muted">支持：</span>
@@ -115,7 +157,7 @@ export function HomePage() {
           <span className="chip">TikTok 链接</span>
         </div>
         {parseError && (
-          <div className="parsed-row"><span className="t-danger">解析失败：{parseError}</span></div>
+          <div className="parsed-row" role="alert"><span className="t-danger">解析失败：{parseError}</span></div>
         )}
         {parsed && (
           <div className="parsed-row">
@@ -206,11 +248,17 @@ export function HomePage() {
             {recentWorks.map((work) => (
               <div className="work-card" key={work.aweme_id}>
                 <div className="work-thumb">
-                  <img
-                    src={thumbUrl(work.aweme_id)}
-                    alt=""
-                    onError={(event) => { (event.currentTarget as HTMLImageElement).style.display = "none"; }}
-                  />
+                  {!failedThumbs.has(work.aweme_id) && (
+                    <img
+                      src={thumbUrl(work.aweme_id)}
+                      alt=""
+                      onError={() => setFailedThumbs((prev) => {
+                        const next = new Set(prev);
+                        next.add(work.aweme_id);
+                        return next;
+                      })}
+                    />
+                  )}
                 </div>
                 <div className="work-body">
                   <div className="work-title" title={work.title}>{work.title || work.aweme_id}</div>

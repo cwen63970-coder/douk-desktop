@@ -34,8 +34,10 @@ export function App() {
       event.preventDefault();
       try {
         const text = await window.douk?.readClipboard?.();
-        if (text) window.dispatchEvent(new CustomEvent("douk:paste-link", { detail: text }));
-        useAppStore.getState().setPage("home");
+        if (!text || !text.trim()) return;
+        const state = useAppStore.getState();
+        state.setPendingLink(text);
+        state.setPage("home");
       } catch (err) {
         useAppStore.getState().setToast(err instanceof Error ? err.message : String(err));
       }
