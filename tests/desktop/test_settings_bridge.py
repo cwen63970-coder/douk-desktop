@@ -160,6 +160,34 @@ def test_empty_update_does_not_write_or_rotate_backup(tmp_path):
     assert not (volume / "settings.json.bak").exists()
 
 
+def test_update_accepts_and_persists_cli_string_keys(tmp_path):
+    volume = _make_volume(tmp_path)
+    bridge = SettingsBridge(volume)
+    changes = {
+        "run_command": "1 2",
+        "ffmpeg": r"C:\Tools\ffmpeg.exe",
+        "live_qualities": "原画",
+    }
+    public = bridge.update(changes)
+    for key, value in changes.items():
+        assert public[key] == value
+    saved = json.loads((volume / "settings.json").read_bytes().decode("utf-8-sig"))
+    for key, value in changes.items():
+        assert saved[key] == value
+    # Round-trip through a fresh bridge reads them back as public settings.
+    again = SettingsBridge(volume).get_public()
+    for key, value in changes.items():
+        assert again[key] == value
+
+
+@pytest.mark.parametrize("key", ["run_command", "ffmpeg", "live_qualities"])
+@pytest.mark.parametrize("bad", [1, True, ["ffmpeg"], {"path": "x"}])
+def test_update_rejects_non_string_cli_keys(tmp_path, key, bad):
+    bridge = SettingsBridge(_make_volume(tmp_path))
+    with pytest.raises(SettingsError):
+        bridge.update({key: bad})
+
+
 def test_set_owner_url_resets_derived_fields_only_on_change(tmp_path):
     volume = _make_volume(tmp_path)
     data = json.loads((volume / "settings.json").read_bytes().decode("utf-8-sig"))

@@ -34,6 +34,9 @@ EDITABLE_SCHEMA: dict[str, type] = {
     "original_quality": bool,
     "douyin_platform": bool,
     "tiktok_platform": bool,
+    "run_command": str,
+    "ffmpeg": str,
+    "live_qualities": str,
 }
 
 ALLOWED_PLATFORMS = ("douyin", "tiktok")

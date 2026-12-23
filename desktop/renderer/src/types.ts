@@ -90,10 +90,16 @@ export interface AppSettings {
   twc_tiktok?: string | null;
   download?: boolean | null;
   max_size?: number | null;
+  chunk?: number | null;
   timeout?: number | null;
   max_retry?: number | null;
   max_pages?: number | null;
   original_quality?: boolean | null;
+  douyin_platform?: boolean | null;
+  tiktok_platform?: boolean | null;
+  run_command?: string | null;
+  ffmpeg?: string | null;
+  live_qualities?: string | null;
   owner_url?: string;
   _meta: SettingsMeta;
   [key: string]: unknown;
