@@ -1,4 +1,5 @@
 import sys
+from os import environ
 from pathlib import Path
 
 ROOT = (
@@ -6,8 +7,13 @@ ROOT = (
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent.parent.parent
 )
-VOLUME = ROOT.joinpath("Volume")
-VOLUME.mkdir(exist_ok=True)
+_VOLUME_OVERRIDE = environ.get("DOUK_VOLUME", "").strip()
+VOLUME = (
+    Path(_VOLUME_OVERRIDE).expanduser()
+    if _VOLUME_OVERRIDE
+    else ROOT.joinpath("Volume")
+)
+VOLUME.mkdir(parents=True, exist_ok=True)
 VERSION_MAJOR = 5
 VERSION_MINOR = 8
 VERSION_BETA = False
