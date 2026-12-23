@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -121,4 +122,71 @@ def test_update_item_inserts_unannounced_item(tmp_path):
     items = store.list_items("job1")
     assert len(items) == 1 and items[0]["aweme_id"] == "new1"
     assert items[0]["status"] == "done" and items[0]["file_path"] == "/tmp/new1.mp4"
+    store.close()
+
+
+def test_create_job_persists_payload(tmp_path):
+    store = _store(tmp_path)
+    payload = {"platform": "douyin", "kind": "collect_music", "ids": [], "collect_id": "c1"}
+    job = store.create_job("job1", "favorites:music", "collect_music", "douyin", {}, payload=payload)
+    assert job["payload"] == payload
+    assert store.get_job("job1")["payload"] == payload
+    assert store.list_jobs()[0]["payload"] == payload
+    store.reset_for_retry("job1")
+    assert store.get_job("job1")["payload"] == payload
+    store.close()
+
+
+def test_create_job_payload_defaults_to_none(tmp_path):
+    store = _store(tmp_path)
+    job = store.create_job("job1", "x", "detail", "douyin", {})
+    assert job["payload"] is None
+    assert store.get_job("job1")["payload"] is None
+    store.close()
+
+
+def test_old_db_without_payload_json_is_migrated(tmp_path):
+    path = tmp_path / "jobs.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY,
+            source_text TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            status TEXT NOT NULL,
+            total INTEGER NOT NULL DEFAULT 0,
+            success INTEGER NOT NULL DEFAULT 0,
+            skipped INTEGER NOT NULL DEFAULT 0,
+            failed INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            options_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+        INSERT INTO jobs (id, source_text, kind, platform, status, options_json, created_at)
+        VALUES ('old1', 'favorites:music', 'collect_music', 'douyin', 'failed', '{}', '2026-12-23T10:00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = JobStore(path)
+    old = store.get_job("old1")
+    assert old["status"] == "failed" and old["payload"] is None
+    job = store.create_job("job2", "favorites:music", "collect_music", "douyin", {}, payload={"kind": "collect_music"})
+    assert job["payload"] == {"kind": "collect_music"}
+    store.close()
+
+    conn = sqlite3.connect(str(path))
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    conn.close()
+    assert "payload_json" in columns
+
+    # Re-opening an already migrated database keeps the data.
+    store = JobStore(path)
+    assert store.get_job("old1")["payload"] is None
+    assert store.get_job("job2")["payload"] == {"kind": "collect_music"}
     store.close()

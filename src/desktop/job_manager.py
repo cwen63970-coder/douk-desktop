@@ -23,6 +23,8 @@ class JobHooks:
         self.on_file_event = on_file_event
         self.stats: dict[str, dict] = {}
         self.meta: dict[str, dict] = {}
+        self.item_states: dict[str, tuple] = {}
+        self.retained_done: set[str] = set()
         self.job_kind: str = ""
 
 
@@ -35,6 +37,7 @@ class JobManager:
         self.link_service = link_service or LinkService(engine)
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self._payloads: dict[str, dict] = {}
+        self._retained_done: dict[str, set[str]] = {}
         self._hooks: dict[str, JobHooks] = {}
         self._current_job_id: str | None = None
         self._current_hooks: JobHooks | None = None
@@ -84,7 +87,7 @@ class JobManager:
 
     def _create_job(self, source_text, kind, platform, parsed, options) -> dict:
         job_id = uuid.uuid4().hex[:12]
-        job = self.store.create_job(job_id, source_text, kind, platform, options)
+        job = self.store.create_job(job_id, source_text, kind, platform, options, payload=parsed)
         self._payloads[job_id] = parsed
         self.queue.put_nowait(job_id)
         self._publish({"type": "job.updated", "job": job})
@@ -97,13 +100,20 @@ class JobManager:
             raise ValueError("任务不存在")
         if job["status"] not in ("partial", "failed", "cancelled"):
             raise ValueError("只有失败/部分完成/已取消的任务可以重试")
-        # Reuse the payload captured at submit time when still in memory: favorites
-        # jobs are created with submit_job() and have no link to re-parse.
-        parsed = self._payloads.get(job_id)
-        if parsed is None:
+        # Prefer the payload captured at submit time, then the copy persisted in
+        # JobStore (survives a sidecar restart). Favorites jobs are created with
+        # submit_job() and have no link that link_service.parse() could rebuild.
+        parsed = self._payloads.get(job_id) or job.get("payload")
+        if not parsed:
+            if str(job["source_text"] or "").startswith("favorites:"):
+                raise ValueError("该收藏任务来自上次运行，无法自动重试，请到「收藏与喜欢」重新发起")
             parsed = await self.link_service.parse(job["source_text"], job["platform"])
+        # reset_for_retry() re-queues every item, but items that already finished
+        # must stay done: upstream will report them as "exists" (skip) on rerun.
+        done_ids = {item["aweme_id"] for item in self.store.list_items(job_id) if item["status"] == "done"}
         self.store.reset_for_retry(job_id)
         self._payloads[job_id] = parsed
+        self._retained_done[job_id] = done_ids
         self.queue.put_nowait(job_id)
         updated = self.store.get_job(job_id)
         self._publish({"type": "job.updated", "job": updated})
@@ -129,6 +139,7 @@ class JobManager:
             try:
                 job = self.store.get_job(job_id)
                 if not job or job["status"] != "queued":
+                    self._retained_done.pop(job_id, None)
                     continue
                 await self._run_job(job_id)
             except asyncio.CancelledError:
@@ -155,6 +166,7 @@ class JobManager:
         self._current_job_id = None
         self._current_hooks = None
         self._hooks.pop(job_id, None)
+        self._retained_done.pop(job_id, None)
 
     @staticmethod
     def _worker_was_cancelled() -> bool:
@@ -163,6 +175,7 @@ class JobManager:
         return bool(cancelling is not None and cancelling() > 0)
 
     async def _run_job(self, job_id: str) -> None:
+        retained_done = self._retained_done.pop(job_id, set())
         job = self.store.get_job(job_id)
         if not job:
             return
@@ -170,6 +183,7 @@ class JobManager:
         self._publish_job(job_id)
         hooks = JobHooks(job_id)
         hooks.job_kind = job["kind"]
+        hooks.retained_done = retained_done
         hooks.on_items = lambda items: self._on_items(job_id, hooks, items)
         hooks.on_file_event = lambda event: self._on_file(job_id, hooks, event)
         self._hooks[job_id] = hooks
@@ -178,7 +192,7 @@ class JobManager:
         options = job.get("options")
         if not isinstance(options, dict):
             options = {}
-        payload = dict(self._payloads.get(job_id) or {})
+        payload = dict(self._payloads.get(job_id) or job.get("payload") or {})
         payload.update(
             {
                 "id": job_id,
@@ -204,14 +218,29 @@ class JobManager:
                 # mid-way) must not stay "pending" and let the job look complete.
                 for item in self.store.list_items(job_id):
                     aweme_id = item["aweme_id"]
-                    if item["status"] in ("pending", "running") and aweme_id not in hooks.stats:
+                    if aweme_id in hooks.stats:
+                        continue
+                    if aweme_id in hooks.retained_done:
+                        # Finished before a retry and not revisited by the rerun.
+                        work = self.store.get_work(aweme_id)
+                        path = (work or {}).get("file_path") or None
+                        hooks.stats[aweme_id] = {"ok": 1, "skip": 0, "fail": 0, "path": path, "error": None}
+                        update = {"status": "done", "reason": None}
+                        if path is not None:
+                            update["file_path"] = path
+                        self.store.update_item(job_id, aweme_id, **update)
+                    elif item["status"] in ("pending", "running"):
                         hooks.stats[aweme_id] = {"ok": 0, "skip": 0, "fail": 1, "path": None, "error": "未处理"}
                         self.store.update_item(job_id, aweme_id, status="failed", reason="未处理")
             counts = self._summarize(hooks)
             if cancelled:
                 status = "cancelled"
             elif error is not None or counts["failed"] > 0:
-                status = "partial" if (counts["success"] + counts["skipped"]) > 0 else "failed"
+                if (counts["success"] + counts["skipped"]) > 0:
+                    status = "partial"
+                else:
+                    status = "failed"
+                    error = error or "全部作品处理失败"
             elif counts["success"] + counts["skipped"] > 0:
                 status = "completed"
             else:
@@ -275,12 +304,30 @@ class JobManager:
             if not agg["path"]:
                 agg["path"] = event.get("path")
         elif status == "skip":
-            agg["skip"] += 1
+            if aweme_id in hooks.retained_done:
+                # Finished before a retry: upstream reports the file as already
+                # existing, but for this job the item is still done.
+                agg["ok"] += 1
+                if not agg["path"]:
+                    work = self.store.get_work(aweme_id)
+                    agg["path"] = (work or {}).get("file_path") or None
+            else:
+                agg["skip"] += 1
         else:
             agg["fail"] += 1
             agg["error"] = event.get("reason") or event.get("error") or "下载失败"
-        item_status, reason, file_path = self._item_state(agg)
-        self.store.update_item(job_id, aweme_id, status=item_status, reason=reason, file_path=file_path)
+        state = self._item_state(agg)
+        if hooks.item_states.get(aweme_id) == state:
+            # Gallery items emit one event per file: coalesce events that do
+            # not change the item's published state.
+            return
+        hooks.item_states[aweme_id] = state
+        item_status, reason, file_path = state
+        update = {"status": item_status, "reason": reason}
+        if file_path is not None:
+            # Never clear a known file_path (e.g. a skip event carries no path).
+            update["file_path"] = file_path
+        self.store.update_item(job_id, aweme_id, **update)
         if status == "ok" and file_path and not self.store.get_work(aweme_id):
             meta = hooks.meta.get(aweme_id, {})
             self.store.upsert_work(

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     failed INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     options_json TEXT NOT NULL DEFAULT '{}',
+    payload_json TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT
@@ -70,6 +71,10 @@ class JobStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "payload_json" not in columns:
+            # Databases created before payload persistence was added.
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN payload_json TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -85,15 +90,29 @@ class JobStore:
             job["options"] = json.loads(job.get("options_json") or "{}")
         except json.JSONDecodeError:
             job["options"] = {}
+        try:
+            payload = json.loads(job.get("payload_json") or "null")
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        job["payload"] = payload if isinstance(payload, dict) else None
         return job
 
-    def create_job(self, job_id: str, source_text: str, kind: str, platform: str, options: dict | None = None) -> dict[str, Any]:
+    def create_job(
+        self,
+        job_id: str,
+        source_text: str,
+        kind: str,
+        platform: str,
+        options: dict | None = None,
+        payload: dict | None = None,
+    ) -> dict[str, Any]:
         options = options or {}
+        payload_json = json.dumps(payload, ensure_ascii=False) if payload is not None else None
         with self._lock:
             self._conn.execute(
-                """INSERT INTO jobs (id, source_text, kind, platform, status, options_json, created_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (job_id, source_text, kind, platform, "queued", json.dumps(options, ensure_ascii=False), _now()),
+                """INSERT INTO jobs (id, source_text, kind, platform, status, options_json, payload_json, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (job_id, source_text, kind, platform, "queued", json.dumps(options, ensure_ascii=False), payload_json, _now()),
             )
             self._conn.commit()
             return self._decode_job(self._conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
