@@ -24,3 +24,5 @@ rich==15.0.0
     # via douk-downloader (pyproject.toml)
 uvicorn==0.52.4
     # via douk-downloader (pyproject.toml)
+websockets==17.4
+    # via douk-downloader (pyproject.toml)

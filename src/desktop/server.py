@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import secrets
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Awaitable
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .link_service import LinkParseError
 from .settings_bridge import SettingsError
@@ -29,11 +30,11 @@ class ParseRequest(BaseModel):
 class JobCreateRequest(BaseModel):
     text: str
     platform: str = "auto"
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = Field(default_factory=dict)
 
 
 class SettingsPatch(BaseModel):
-    values: dict[str, Any] = {}
+    values: dict[str, Any] = Field(default_factory=dict)
     owner_url: str | None = None
 
 
@@ -63,9 +64,21 @@ def create_app(service) -> FastAPI:
         allow_headers=["*"],
     )
 
+    def _token_ok(provided: str | None) -> bool:
+        # Fail closed when no token is configured; constant-time comparison.
+        return (
+            bool(service.token)
+            and isinstance(provided, str)
+            and secrets.compare_digest(provided, service.token)
+        )
+
     def require_token(x_desktop_token: str = Header(default="")) -> None:
-        if x_desktop_token != service.token:
+        if not _token_ok(x_desktop_token):
             raise HTTPException(status_code=401, detail="无效的令牌")
+
+    def ensure_idle(detail: str) -> None:
+        if service.jobs.is_busy():
+            raise HTTPException(status_code=409, detail=detail)
 
     @app.get("/health", dependencies=[Depends(require_token)])
     async def health():
@@ -116,8 +129,8 @@ def create_app(service) -> FastAPI:
 
     @app.put("/api/settings", dependencies=[Depends(require_token)])
     async def update_settings(body: SettingsPatch):
-        if service.jobs.is_busy():
-            raise HTTPException(status_code=409, detail="有任务进行中，请等待完成后再修改设置")
+        ensure_idle("有任务进行中，请等待完成后再修改设置")
+        changed = bool(body.values) or body.owner_url is not None
         try:
             if body.values:
                 service.bridge.update(body.values)
@@ -125,13 +138,13 @@ def create_app(service) -> FastAPI:
                 service.bridge.set_owner_url(body.owner_url)
         except SettingsError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        await service.engine.reload()
+        if changed:
+            await service.engine.reload()
         return service.bridge.get_public()
 
     @app.post("/api/accounts/{platform}/cookie", dependencies=[Depends(require_token)])
     async def set_cookie(platform: str, body: CookieRequest):
-        if service.jobs.is_busy():
-            raise HTTPException(status_code=409, detail="有任务进行中，请等待完成后再修改 Cookie")
+        ensure_idle("有任务进行中，请等待完成后再修改 Cookie")
         try:
             service.bridge.set_cookie(platform, body.cookie)
         except SettingsError as exc:
@@ -141,8 +154,7 @@ def create_app(service) -> FastAPI:
 
     @app.delete("/api/accounts/{platform}/cookie", dependencies=[Depends(require_token)])
     async def clear_cookie(platform: str):
-        if service.jobs.is_busy():
-            raise HTTPException(status_code=409, detail="有任务进行中，请等待完成后再修改 Cookie")
+        ensure_idle("有任务进行中，请等待完成后再修改 Cookie")
         try:
             service.bridge.clear_cookie(platform)
         except SettingsError as exc:
@@ -151,11 +163,12 @@ def create_app(service) -> FastAPI:
         return service.bridge.get_public()
 
     async def _owner_sec_uid() -> str:
-        raw = service.bridge.read_all()
-        owner = raw.get("owner_url") or {}
-        url = owner.get("url", "") if isinstance(owner, dict) else ""
+        # get_public() degrades gracefully on a corrupt settings.json.
+        public = service.bridge.get_public()
+        url = public.get("owner_url") or ""
         if not url:
-            raise HTTPException(status_code=400, detail="请先在设置页填写「我的主页链接」（owner_url）")
+            detail = (public.get("_meta") or {}).get("settings_error") or "请先在设置页填写「我的主页链接」（owner_url）"
+            raise HTTPException(status_code=400, detail=detail)
         try:
             parsed = await service.links.parse(url, "douyin")
         except LinkParseError as exc:
@@ -214,7 +227,7 @@ def create_app(service) -> FastAPI:
 
     @app.get("/api/archive/thumb/{aweme_id}")
     async def thumb(aweme_id: str, token: str = Query(default="")):
-        if token != service.token:
+        if not _token_ok(token):
             raise HTTPException(status_code=401, detail="无效的令牌")
         path = await asyncio.to_thread(service.archive.ensure_thumb, aweme_id)
         if not path or not path.is_file():
@@ -223,18 +236,53 @@ def create_app(service) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket(ws: WebSocket, token: str = Query(default="")):
-        if token != service.token:
+        if not _token_ok(token):
             await ws.close(code=4401)
             return
         await ws.accept()
         queue = service.bus.subscribe()
+        # The connection is push-only, so watch receive() alongside the event
+        # queue: an idle client disconnect is only noticed by receive(), and
+        # without this the handler would stay parked on queue.get() forever,
+        # leaking the subscription and blocking graceful shutdown.
+        def _consume(task: asyncio.Task) -> None:
+            # Mark helper-task failures as retrieved so they never surface as
+            # "Task exception was never retrieved" on shutdown.
+            if not task.cancelled():
+                task.exception()
+
+        def _spawn(coro: Awaitable) -> asyncio.Task:
+            task = asyncio.create_task(coro)
+            task.add_done_callback(_consume)
+            return task
+
+        receiver = _spawn(ws.receive())
+        getter = _spawn(queue.get())
         try:
             while True:
-                event = await queue.get()
+                done, _ = await asyncio.wait({receiver, getter}, return_when=asyncio.FIRST_COMPLETED)
+                if receiver in done:
+                    # A frame or disconnect from the client ends this push-only stream.
+                    try:
+                        receiver.result()
+                    except Exception:
+                        pass
+                    break
+                event = getter.result()
                 await ws.send_json(event)
-        except WebSocketDisconnect:
+                getter = _spawn(queue.get())
+        except Exception:
+            # Send failures / disconnects simply end the subscription.
             pass
         finally:
+            # Unsubscribe before any await: task cancellation (disconnect or
+            # shutdown) can interrupt the awaits below and skip later cleanup.
             service.bus.unsubscribe(queue)
+            receiver.cancel()
+            getter.cancel()
+            # asyncio.wait, not gather(return_exceptions=True): gather turns a
+            # cancelled child into a fresh CancelledError(""), which loses the
+            # server's cancellation message and escapes its cancel scope.
+            await asyncio.wait({receiver, getter})
 
     return app

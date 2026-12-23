@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 
 from ..application.main_terminal import TikTok
@@ -98,9 +99,15 @@ class Engine:
             self._db_entered = True
         await self.reload()
 
-    async def reload(self) -> None:
-        # Build everything into locals first: if anything raises, the previous
-        # parameter / tk (and its open HTTP client) stay intact and usable.
+    def _build_parameter(self):
+        """Build Parameter / DesktopTikTok synchronously.
+
+        Runs in a worker thread (see ``reload``): Parameter.__init__ probes
+        proxies with blocking requests and must not stall the event loop.
+        Returns ``(parameter, tk)``; if a step after Parameter() fails, the
+        half-built parameter is closed before re-raising so its client leaks
+        nothing.
+        """
         settings = Settings(self.bridge.volume, self.console)
         values = settings.read()
         cookie = Cookie(settings, self.console)
@@ -119,10 +126,18 @@ class Engine:
             tk = DesktopTikTok(parameter, self.db)
         except BaseException:
             try:
-                await parameter.close_client()
+                # No running loop in this worker thread, so close_client() can
+                # be driven to completion with asyncio.run().
+                asyncio.run(parameter.close_client())
             except Exception:
                 pass
             raise
+        return parameter, tk
+
+    async def reload(self) -> None:
+        # Build off the event loop first: if anything raises, the previous
+        # parameter / tk (and its open HTTP client) stay intact and usable.
+        parameter, tk = await asyncio.to_thread(self._build_parameter)
         previous = self.parameter
         if previous is not None:
             try:

@@ -15,6 +15,9 @@ __all__ = ["DesktopService"]
 
 class DesktopService:
     def __init__(self, volume: Path, token: str = ""):
+        if not token:
+            # An empty token would otherwise fail open on the HTTP/WS auth checks.
+            raise ValueError("sidecar token is required")
         self.volume = Path(volume)
         self.token = token
         desktop_dir = self.volume / "desktop"

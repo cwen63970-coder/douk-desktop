@@ -21,6 +21,7 @@ dependencies = [
     "pyperclip>=1.11.0",
     "rich>=15.0.0",
     "uvicorn>=0.52.4",
+    "websockets>=15.0",
 ]
 
 [project.urls]

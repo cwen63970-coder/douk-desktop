@@ -536,6 +536,28 @@ def test_reload_failure_keeps_previous_state(monkeypatch, fail_at, expected_erro
         assert created["parameters"][0].close_calls == 1
 
 
+def test_reload_builds_parameter_off_the_calling_thread(monkeypatch):
+    import threading
+
+    created = _install_reload_fakes(monkeypatch)
+    base_settings = engine_mod.Settings
+    seen = {}
+
+    class ThreadRecordingSettings(base_settings):
+        def __init__(self, volume, console):
+            seen["ident"] = threading.get_ident()
+            super().__init__(volume, console)
+
+    monkeypatch.setattr(engine_mod, "Settings", ThreadRecordingSettings)
+    engine = _engine(_FakeTK())
+    caller_ident = threading.get_ident()
+
+    asyncio.run(engine.reload())
+
+    assert seen["ident"] != caller_ident
+    assert engine.parameter is created["parameters"][0]
+
+
 def test_reload_success_swaps_and_closes_previous(monkeypatch):
     created = _install_reload_fakes(monkeypatch)
     old_param = _FakeParam()
